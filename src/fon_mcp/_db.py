@@ -193,6 +193,30 @@ def _create_schema(con: duckdb.DuckDBPyConnection) -> None:
         )
     """)
 
+    # v2 warehouse sync state & watchlist
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS sync_state (
+            dataset       VARCHAR NOT NULL,
+            scope         VARCHAR NOT NULL,
+            earliest_date DATE,
+            latest_date   DATE,
+            last_run_at   TIMESTAMPTZ,
+            last_status   VARCHAR,
+            last_error    VARCHAR,
+            rows_synced   INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (dataset, scope)
+        )
+    """)
+
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS watchlist (
+            fund_code VARCHAR NOT NULL PRIMARY KEY,
+            priority  INTEGER NOT NULL DEFAULT 1,
+            notes     VARCHAR NOT NULL DEFAULT '',
+            added_at  TIMESTAMPTZ NOT NULL
+        )
+    """)
+
 
 # ---------------------------------------------------------------------------
 # TTL-aware generic helpers
@@ -257,19 +281,39 @@ def _merge_intervals(
     return merged
 
 
+def _execute_batched_upsert(
+    con: duckdb.DuckDBPyConnection,
+    prefix_sql: str,
+    suffix_sql: str,
+    rows: list[tuple[Any, ...]],
+    num_cols: int,
+    batch_size: int = 500,
+) -> None:
+    """Insert rows in multi-row ``VALUES`` batches (100x+ faster than DuckDB executemany)."""
+    if not rows:
+        return
+    row_ph = "(" + ",".join("?" * num_cols) + ")"
+    for i in range(0, len(rows), batch_size):
+        batch = rows[i : i + batch_size]
+        values_sql = ",".join([row_ph] * len(batch))
+        params = [val for tup in batch for val in tup]
+        con.execute(f"{prefix_sql} VALUES {values_sql} {suffix_sql}", params)
+
+
 def _record_fetch_ranges(
     con: duckdb.DuckDBPyConnection, range_rows: list[tuple[str, str, str, datetime]]
 ) -> None:
     if not range_rows:
         return
-    con.executemany(
+    _execute_batched_upsert(
+        con,
+        "INSERT INTO price_fetch_ranges (fund_code, start_date, end_date, fetched_at)",
         """
-        INSERT INTO price_fetch_ranges (fund_code, start_date, end_date, fetched_at)
-        VALUES (?, ?, ?, ?)
         ON CONFLICT (fund_code, start_date, end_date) DO UPDATE SET
             fetched_at = excluded.fetched_at
         """,
         range_rows,
+        num_cols=4,
     )
 
 
@@ -528,12 +572,14 @@ def _price_cache_executemany(tuples: list[tuple]) -> None:
     if not tuples:
         return
     con = get()
-    con.executemany(
+    _execute_batched_upsert(
+        con,
         """
         INSERT INTO price_cache (
             fund_code, date, price, portfolio_size, share_count, person_count, fund_type, cached_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        """
         ON CONFLICT (fund_code, date) DO UPDATE SET
             price          = excluded.price,
             portfolio_size = excluded.portfolio_size,
@@ -543,6 +589,7 @@ def _price_cache_executemany(tuples: list[tuple]) -> None:
             cached_at      = excluded.cached_at
         """,
         tuples,
+        num_cols=8,
     )
 
 
@@ -571,12 +618,14 @@ def fund_catalog_upsert(fund_type: str, entries: list[dict]) -> None:
     ]
     with _lock:
         con = get()
-        con.executemany(
+        _execute_batched_upsert(
+            con,
             """
             INSERT INTO fund_catalog (
                 fund_code, title, fund_type, price, portfolio_size, latest_date, cached_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            """
             ON CONFLICT (fund_code) DO UPDATE SET
                 title          = excluded.title,
                 fund_type      = excluded.fund_type,
@@ -586,6 +635,7 @@ def fund_catalog_upsert(fund_type: str, entries: list[dict]) -> None:
                 cached_at      = excluded.cached_at
             """,
             tuples,
+            num_cols=7,
         )
 
 
@@ -655,6 +705,54 @@ def allocation_cache_set(fund_code: str, date_str: str, assets: dict) -> None:
             """,
             [code, date_str, json.dumps(assets), _now()],
         )
+
+
+def allocation_cache_set_bulk(entries: list[tuple[str, str, dict]]) -> int:
+    """Bulk upsert allocation entries: list of ``(fund_code, date_str, assets_dict)``."""
+    if not entries:
+        return 0
+    now = _now()
+    tuples = [
+        (code.strip().upper(), date_str, json.dumps(assets), now)
+        for code, date_str, assets in entries
+    ]
+    with _lock:
+        con = get()
+        _execute_batched_upsert(
+            con,
+            "INSERT INTO allocation_cache (fund_code, date, asset_json, cached_at)",
+            """
+            ON CONFLICT (fund_code, date) DO UPDATE SET
+                asset_json = excluded.asset_json,
+                cached_at  = excluded.cached_at
+            """,
+            tuples,
+            num_cols=4,
+        )
+    return len(tuples)
+
+
+def allocation_cache_latest(fund_code: str, ttl_seconds: int) -> tuple[str, dict] | None:
+    """Return newest ``(date_str, assets_dict)`` for *fund_code* if within *ttl_seconds*."""
+    code = fund_code.strip().upper()
+    with _lock:
+        con = get()
+        rows = con.execute(
+            """
+            SELECT date::VARCHAR, asset_json, cached_at
+            FROM allocation_cache
+            WHERE fund_code = ?
+            ORDER BY date DESC
+            LIMIT 1
+            """,
+            [code],
+        ).fetchall()
+    if not rows:
+        return None
+    date_str, asset_json, cached_at = rows[0]
+    if (_now() - cached_at).total_seconds() > ttl_seconds:
+        return None
+    return str(date_str), json.loads(asset_json)
 
 
 # ---------------------------------------------------------------------------
@@ -921,6 +1019,170 @@ def lookup_fund_oid(fund_code: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------
+# Sync state & watchlist helpers (v2 warehouse)
+# ---------------------------------------------------------------------------
+
+
+def sync_state_get(dataset: str, scope: str) -> dict | None:
+    """Return sync state row for ``(dataset, scope)`` or ``None``."""
+    with _lock:
+        con = get()
+        row = con.execute(
+            """
+            SELECT dataset, scope, earliest_date::VARCHAR, latest_date::VARCHAR,
+                   last_run_at::VARCHAR, last_status, last_error, rows_synced
+            FROM sync_state
+            WHERE dataset = ? AND scope = ?
+            """,
+            [dataset, scope],
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "dataset": row[0],
+        "scope": row[1],
+        "earliest_date": row[2],
+        "latest_date": row[3],
+        "last_run_at": row[4],
+        "last_status": row[5],
+        "last_error": row[6],
+        "rows_synced": row[7],
+    }
+
+
+def sync_state_list() -> list[dict]:
+    """Return all sync state rows ordered by ``dataset, scope``."""
+    with _lock:
+        con = get()
+        rows = con.execute(
+            """
+            SELECT dataset, scope, earliest_date::VARCHAR, latest_date::VARCHAR,
+                   last_run_at::VARCHAR, last_status, last_error, rows_synced
+            FROM sync_state
+            ORDER BY dataset, scope
+            """
+        ).fetchall()
+    return [
+        {
+            "dataset": r[0],
+            "scope": r[1],
+            "earliest_date": r[2],
+            "latest_date": r[3],
+            "last_run_at": r[4],
+            "last_status": r[5],
+            "last_error": r[6],
+            "rows_synced": r[7],
+        }
+        for r in rows
+    ]
+
+
+def sync_state_upsert(
+    dataset: str,
+    scope: str,
+    *,
+    earliest_date: str | None = None,
+    latest_date: str | None = None,
+    status: str = "ok",
+    error: str | None = None,
+    rows_synced: int = 0,
+) -> None:
+    """Upsert sync progress, expanding date bounds and accumulating rows_synced."""
+    now = _now()
+    with _lock:
+        con = get()
+        con.execute(
+            """
+            INSERT INTO sync_state (
+                dataset, scope, earliest_date, latest_date,
+                last_run_at, last_status, last_error, rows_synced
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (dataset, scope) DO UPDATE SET
+                earliest_date = CASE
+                    WHEN sync_state.earliest_date IS NULL THEN excluded.earliest_date
+                    WHEN excluded.earliest_date IS NULL THEN sync_state.earliest_date
+                    ELSE LEAST(sync_state.earliest_date, excluded.earliest_date)
+                END,
+                latest_date = CASE
+                    WHEN sync_state.latest_date IS NULL THEN excluded.latest_date
+                    WHEN excluded.latest_date IS NULL THEN sync_state.latest_date
+                    ELSE GREATEST(sync_state.latest_date, excluded.latest_date)
+                END,
+                last_run_at = excluded.last_run_at,
+                last_status = excluded.last_status,
+                last_error  = excluded.last_error,
+                rows_synced = sync_state.rows_synced + excluded.rows_synced
+            """,
+            [dataset, scope, earliest_date, latest_date, now, status, error, int(rows_synced)],
+        )
+
+
+def watchlist_list() -> list[dict]:
+    """Return all watched funds ordered by priority descending, code ascending."""
+    with _lock:
+        con = get()
+        rows = con.execute(
+            """
+            SELECT fund_code, priority, notes, added_at::VARCHAR
+            FROM watchlist
+            ORDER BY priority DESC, fund_code ASC
+            """
+        ).fetchall()
+    return [
+        {
+            "fund_code": r[0],
+            "priority": r[1],
+            "notes": r[2],
+            "added_at": r[3],
+        }
+        for r in rows
+    ]
+
+
+def watchlist_add(fund_code: str, *, priority: int = 1, notes: str = "") -> dict:
+    """Add or update a fund in the local watchlist."""
+    code = fund_code.strip().upper()
+    now = _now()
+    with _lock:
+        con = get()
+        con.execute(
+            """
+            INSERT INTO watchlist (fund_code, priority, notes, added_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (fund_code) DO UPDATE SET
+                priority = excluded.priority,
+                notes    = excluded.notes
+            """,
+            [code, int(priority), notes, now],
+        )
+        row = con.execute(
+            "SELECT fund_code, priority, notes, added_at::VARCHAR FROM watchlist WHERE fund_code = ?",
+            [code],
+        ).fetchone()
+    return {
+        "fund_code": row[0],
+        "priority": row[1],
+        "notes": row[2],
+        "added_at": row[3],
+    }
+
+
+def watchlist_remove(fund_code: str) -> bool:
+    """Remove a fund from the watchlist. Returns ``True`` if a row was deleted."""
+    code = fund_code.strip().upper()
+    with _lock:
+        con = get()
+        exists = con.execute(
+            "SELECT 1 FROM watchlist WHERE fund_code = ? LIMIT 1", [code]
+        ).fetchone()
+        if not exists:
+            return False
+        con.execute("DELETE FROM watchlist WHERE fund_code = ?", [code])
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Cache invalidation
 # ---------------------------------------------------------------------------
 
@@ -957,6 +1219,8 @@ def cache_status() -> dict:
         "document_cache",
         "metrics_cache",
         "disclosure_fts",
+        "sync_state",
+        "watchlist",
     ]
     result: dict[str, Any] = {}
     with _lock:

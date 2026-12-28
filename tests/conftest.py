@@ -7,6 +7,7 @@ import pytest
 import tefas_client._client as _tefas_client_module
 
 from fon_mcp import _db as db
+from fon_mcp._engine import reset_engine
 from fon_mcp._settings import Settings
 
 # ---------------------------------------------------------------------------
@@ -67,12 +68,22 @@ def isolated_db(tmp_path):
     db.close()
 
 
+@pytest.fixture(autouse=True)
+def reset_engine_fixture() -> object:
+    """Ensure every test gets a fresh FonEngine bound to its Settings."""
+    reset_engine()
+    yield
+    reset_engine()
+
+
 @pytest.fixture
 def test_settings(tmp_path, monkeypatch):
     """Provide a Settings instance with fast TTLs pointing to tmp_path."""
     cfg = Settings(
         db_file=str(tmp_path / "test.duckdb"),
         attachments_dir=str(tmp_path / "attachments"),
+        tefas_min_interval_seconds=0.0,
+        kap_min_interval_seconds=0.0,
         risk_free_rate=0.40,
         cache_ttl_price=3600,
         cache_ttl_snapshot=900,
@@ -84,6 +95,7 @@ def test_settings(tmp_path, monkeypatch):
         cache_ttl_metrics=3600,
     )
     monkeypatch.setattr("fon_mcp._settings._settings", cfg)
+    reset_engine()
     return cfg
 
 

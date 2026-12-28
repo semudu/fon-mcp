@@ -446,7 +446,7 @@ wheels = [
 
 [[package]]
 name = "fon-mcp"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "duckdb" },
@@ -456,6 +456,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "pydantic-settings" },
     { name = "pymupdf" },
+    { name = "pytz" },
     { name = "tefas-client" },
 ]
 
@@ -475,7 +476,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "duckdb", specifier = ">=1.1" },
-    { name = "kap-client", specifier = ">=1.1.1" },
+    { name = "kap-client", specifier = ">=1.3.0" },
     { name = "markitdown", extras = ["docx", "pdf"], specifier = ">=0.1" },
     { name = "mcp", extras = ["cli"], specifier = ">=1.0,<1.27" },
     { name = "pydantic", specifier = ">=2.0" },
@@ -483,8 +484,9 @@ requires-dist = [
     { name = "pymupdf", specifier = ">=1.27.2.3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
+    { name = "pytz", specifier = ">=2024.1" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4" },
-    { name = "tefas-client", specifier = ">=2.0.2" },
+    { name = "tefas-client", specifier = ">=2.2.1" },
 ]
 provides-extras = ["dev"]
 
@@ -599,15 +601,15 @@ wheels = [
 
 [[package]]
 name = "kap-client"
-version = "1.1.1"
+version = "1.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2b/6c/bba6fbd0d77aad1c61b96759ea2395137e2b1b8d45d74e2f05fc835e31f7/kap_client-1.1.1.tar.gz", hash = "sha256:84cfe91339e9926032f88b8cf39fc45ea58d5994c3710d8a92e2d68a7fd0a478", size = 67350, upload-time = "2026-05-04T20:11:48.564Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c1/ca/03737aa0eec69dffc7f51ee0cab68ef1b79576801886bc210c61181c7d04/kap_client-1.3.0.tar.gz", hash = "sha256:881d87a20bf444dc7bfb5ab35d4846950dbbc06c7b3eca26d4da71dcb769b445", size = 77326, upload-time = "2026-12-28T09:05:03.99Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0d/ea/abc2358558e7d7d538565a86f7295261e0ad3b035ca77d2de7b322747faf/kap_client-1.1.1-py3-none-any.whl", hash = "sha256:9f6117264e920557809d0eb8742160ba96c3077a3489a6524f74b50c4a77fc34", size = 21141, upload-time = "2026-05-04T20:11:47.372Z" },
+    { url = "https://files.pythonhosted.org/packages/4c/fc/2e71efe00d3837c44e8a0ac0f481dd7070dec00c984183ac0b1cb53aae32/kap_client-1.3.0-py3-none-any.whl", hash = "sha256:cd114219508555d297e834118fec69bf68807d792801bbd02d521fb2c1da7544", size = 25193, upload-time = "2026-12-28T09:05:02.814Z" },
 ]
 
 [[package]]
@@ -1493,6 +1495,15 @@ wheels = [
 ]
 
 [[package]]
+name = "pytz"
+version = "2026.6"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f5/b0/168030b0bfcc334cf09fa3313afdb888d892c8a0027324683d1de0ec277e/pytz-2026.6.tar.gz", hash = "sha256:3b0fc2727707663d6e517936f444fd8a8b240f1fc32f4bf7ee03274245945284", size = 318520, upload-time = "2026-10-29T09:05:47.011Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b6/25/564f3fc5b70c1398d706c51f2b1470d0ea0b1b2f96fee67877b6f5bdf3b6/pytz-2026.6-py2.py3-none-any.whl", hash = "sha256:7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3", size = 506321, upload-time = "2026-10-29T09:05:45.14Z" },
+]
+
+[[package]]
 name = "pywin32"
 version = "311"
 source = { registry = "https://pypi.org/simple" }
@@ -1770,15 +1781,15 @@ wheels = [
 
 [[package]]
 name = "tefas-client"
-version = "2.0.2"
+version = "2.2.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/32/5c/9b37aa06969292e2b403630f0664703950a5c0c3dcfa79056aeaba37c245/tefas_client-2.0.2.tar.gz", hash = "sha256:4f405ba97b5bd41dc024c067e2312c14fa050cbda4d162e9c461c6db71ef35c1", size = 64907, upload-time = "2026-05-04T20:09:53.921Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c0/52/6017181a7a5c74e9c2ea3344bcadf2bb807a701261334fc5767aa40e0851/tefas_client-2.2.1.tar.gz", hash = "sha256:5536a37176ea353fc0b94360bd22f8035fe44176937cc150c3f40179cccc0610", size = 71423, upload-time = "2026-12-28T06:21:36.472Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b2/83/8b93e21a0ea495bcd4d62a8df1aed0b1cb461b6a84ec7f487a6e498dba63/tefas_client-2.0.2-py3-none-any.whl", hash = "sha256:b3fafcbf5b210c3ee1e4e4d444dd46d8627f2584cf6966384d7de104f3f505ad", size = 20978, upload-time = "2026-05-04T20:09:52.671Z" },
+    { url = "https://files.pythonhosted.org/packages/0d/ee/851a882edf30add066f866be1891aaea6d2099b46af67f6ad3acf66a6702/tefas_client-2.2.1-py3-none-any.whl", hash = "sha256:60b61329170d0ac9fd9bc3116c4cb2e74dbed15f475b524348b82d59b7aef039", size = 21523, upload-time = "2026-12-28T06:21:35.232Z" },
 ]
 
 [[package]]

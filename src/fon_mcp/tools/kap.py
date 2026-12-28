@@ -11,7 +11,6 @@ import re
 from datetime import date, timedelta
 from pathlib import Path
 
-import httpx
 from kap_client import FundGroup, FundSubject, Kap
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -19,6 +18,7 @@ from mcp.types import ToolAnnotations
 from fon_mcp import _db as db
 from fon_mcp import _documents as docs
 from fon_mcp import warmup as _warmup_mod
+from fon_mcp._engine import get_engine
 from fon_mcp._settings import get as settings
 
 logger = logging.getLogger(__name__)
@@ -201,25 +201,39 @@ def _ensure_document_cached(url: str, cfg, filename: str = "") -> tuple[dict, st
     attachments_dir.mkdir(parents=True, exist_ok=True)
     safe_name, save_path = _safe_attachment_path(attachments_dir, url, filename)
 
-    with httpx.Client(timeout=60, follow_redirects=True) as client:
-        resp = client.get(url, headers={"Referer": "https://www.kap.org.tr/"})
-        resp.raise_for_status()
-        save_path.write_bytes(resp.content)
+    def _download_and_extract() -> dict:
+        recheck = db.document_cache_get(
+            url, cfg.cache_ttl_document, min_version=docs.EXTRACTOR_VERSION
+        )
+        if recheck is not None:
+            if filename:
+                recheck = {**recheck, "filename": filename}
+            return recheck
 
-    extracted = docs.extract_document(str(save_path))
-    db.document_cache_set(
-        url,
-        safe_name,
-        extracted["content"],
-        extracted["total_chars"],
-        pages=extracted["pages"],
-        outline=extracted["outline"],
-        extractor_version=extracted["extractor_version"],
-    )
-    return {
-        "filename": safe_name,
-        **extracted,
-    }, "api"
+        raw_bytes = get_engine().call_kap(
+            lambda k: k.download_attachment(url),
+            client_cls=Kap,
+            timeout=60.0,
+        )
+        save_path.write_bytes(raw_bytes)
+
+        extracted = docs.extract_document(str(save_path))
+        db.document_cache_set(
+            url,
+            safe_name,
+            extracted["content"],
+            extracted["total_chars"],
+            pages=extracted["pages"],
+            outline=extracted["outline"],
+            extractor_version=extracted["extractor_version"],
+        )
+        return {
+            "filename": safe_name,
+            **extracted,
+        }
+
+    doc = get_engine().singleflight.do(f"doc:{url}", _download_and_extract)
+    return doc, "api"
 
 
 def _resolve_subject(subject: str) -> str | None:
@@ -266,8 +280,10 @@ def register(mcp: FastMCP) -> None:
         if cached_json:
             return {"fund_group": group_str, "funds": json.loads(cached_json), "source": "cache"}
 
-        with Kap() as kap:
-            funds = kap.fetch_funds(group_str, include_liquidated=include_liquidated)
+        funds = get_engine().call_kap(
+            lambda kap: kap.fetch_funds(group_str, include_liquidated=include_liquidated),
+            client_cls=Kap,
+        )
 
         result = [
             {
@@ -339,12 +355,14 @@ def register(mcp: FastMCP) -> None:
 
         if fund_oid and subject_oids and len(subject_oids) == 1 and days_total <= 365:
             try:
-                with Kap() as kap:
-                    disclosures = kap.fetch_fund_disclosures_by_filter(
+                disclosures = get_engine().call_kap(
+                    lambda kap: kap.fetch_fund_disclosures_by_filter(
                         fund_oid=fund_oid,
                         subject_oid=subject_oids[0],
                         days=days_total + 1,
-                    )
+                    ),
+                    client_cls=Kap,
+                )
                 # Eski endpoint aralık dışını dahil etmez, biz de başlangıç tarihini uygulayalım
                 start_dt = date.fromisoformat(start_date)
                 disclosures = [d for d in disclosures if d.publish_datetime.date() >= start_dt]
@@ -356,38 +374,43 @@ def register(mcp: FastMCP) -> None:
                 used_filter = False
 
         if not used_filter:
-            with Kap() as kap:
-                if resolved_group:
-                    disclosures = _fetch_disclosures_chunked(
+            if resolved_group:
+                disclosures = get_engine().call_kap(
+                    lambda kap: _fetch_disclosures_chunked(
                         kap,
                         start_date=start_date,
                         end_date=end_date,
                         fund_code=code,
                         fund_group=resolved_group,
                         subject_oids=subject_oids,
-                    )
-                else:
-                    # Son çare: tüm grupları tara (nadir durum)
-                    logger.warning("Fon grubu bulunamadı (%s), tüm gruplar taranıyor", code)
-                    seen: set[int] = set()
-                    disclosures = []
-                    for grp in _warmup_mod._KAP_FUND_GROUPS:
-                        try:
-                            batch = _fetch_disclosures_chunked(
+                    ),
+                    client_cls=Kap,
+                )
+            else:
+                # Son çare: tüm grupları tara (nadir durum)
+                logger.warning("Fon grubu bulunamadı (%s), tüm gruplar taranıyor", code)
+                seen: set[int] = set()
+                disclosures = []
+                for grp in _warmup_mod._KAP_FUND_GROUPS:
+                    try:
+                        batch = get_engine().call_kap(
+                            lambda kap, _g=grp: _fetch_disclosures_chunked(
                                 kap,
                                 start_date=start_date,
                                 end_date=end_date,
                                 fund_code=code,
-                                fund_group=grp,
+                                fund_group=_g,
                                 subject_oids=subject_oids,
-                            )
-                        except Exception:
-                            continue
-                        for d in batch:
-                            if d.index not in seen:
-                                seen.add(d.index)
-                                disclosures.append(d)
-                    disclosures.sort(key=lambda d: d.publish_datetime, reverse=True)
+                            ),
+                            client_cls=Kap,
+                        )
+                    except Exception:
+                        continue
+                    for d in batch:
+                        if d.index not in seen:
+                            seen.add(d.index)
+                            disclosures.append(d)
+                disclosures.sort(key=lambda d: d.publish_datetime, reverse=True)
 
         result = [
             {
@@ -466,12 +489,10 @@ def register(mcp: FastMCP) -> None:
         if cached:
             return {"url": url, "content": json.loads(cached), "source": "cache"}
 
-        with httpx.Client(timeout=30, follow_redirects=True) as client:
-            resp = client.get(url)
-            resp.raise_for_status()
-            html = resp.text
-
-        content = _html_to_text(html)
+        content = get_engine().call_kap(
+            lambda k: k.fetch_disclosure_detail(url, as_text=True),
+            client_cls=Kap,
+        )
         db.cache_set("disclosure_detail_cache", "url", url, content)
         return {"url": url, "content": content, "source": "api"}
 
@@ -485,8 +506,10 @@ def register(mcp: FastMCP) -> None:
         Returns:
             {index, attachments: [{filename, url}]}
         """
-        with Kap() as kap:
-            attachments = kap.fetch_attachments(disclosure_index)
+        attachments = get_engine().call_kap(
+            lambda kap: kap.fetch_attachments(disclosure_index),
+            client_cls=Kap,
+        )
 
         result = [{"filename": att.filename, "url": att.url} for att in attachments]
         return {"index": disclosure_index, "attachments": result, "count": len(result)}
@@ -564,10 +587,12 @@ def register(mcp: FastMCP) -> None:
         attachments_dir.mkdir(parents=True, exist_ok=True)
         safe_name, save_path = _safe_attachment_path(attachments_dir, url, filename)
 
-        with httpx.Client(timeout=60, follow_redirects=True) as client:
-            resp = client.get(url, headers={"Referer": "https://www.kap.org.tr/"})
-            resp.raise_for_status()
-            save_path.write_bytes(resp.content)
+        raw_bytes = get_engine().call_kap(
+            lambda k: k.download_attachment(url),
+            client_cls=Kap,
+            timeout=60.0,
+        )
+        save_path.write_bytes(raw_bytes)
 
         return {
             "filename": safe_name,
@@ -729,12 +754,14 @@ def register(mcp: FastMCP) -> None:
         if fund_oid and subject_oid_value:
             try:
                 filter_days = max(search_ranges)
-                with Kap() as kap:
-                    disclosures = kap.fetch_fund_disclosures_by_filter(
+                disclosures = get_engine().call_kap(
+                    lambda kap: kap.fetch_fund_disclosures_by_filter(
                         fund_oid=fund_oid,
                         subject_oid=subject_oid_value,
                         days=filter_days,
-                    )
+                    ),
+                    client_cls=Kap,
+                )
                 with_attachment = [d for d in disclosures if d.has_attachment]
                 actual_days = filter_days
                 logger.info(
@@ -766,38 +793,45 @@ def register(mcp: FastMCP) -> None:
                         days,
                     )
 
-                with Kap() as kap:
-                    if resolved_group:
-                        disclosures = _fetch_disclosures_chunked(
+                if resolved_group:
+                    disclosures = get_engine().call_kap(
+                        lambda kap, _s=start_dt, _e=end_dt: _fetch_disclosures_chunked(
                             kap,
-                            start_date=start_dt.isoformat(),
-                            end_date=end_dt.isoformat(),
+                            start_date=_s.isoformat(),
+                            end_date=_e.isoformat(),
                             fund_code=code,
                             fund_group=resolved_group,
                             subject_oids=subject_oids,
-                        )
-                    else:
-                        # Son çare: tüm grupları tara (warmup başarısız olduysa)
-                        logger.warning("Fon grubu bulunamadı (%s), tüm gruplar taranıyor", code)
-                        seen: set[int] = set()
-                        disclosures = []
-                        for grp in _warmup_mod._KAP_FUND_GROUPS:
-                            try:
-                                batch = _fetch_disclosures_chunked(
-                                    kap,
-                                    start_date=start_dt.isoformat(),
-                                    end_date=end_dt.isoformat(),
-                                    fund_code=code,
-                                    fund_group=grp,
-                                    subject_oids=subject_oids,
-                                )
-                            except Exception:
-                                continue
-                            for d in batch:
-                                if d.index not in seen:
-                                    seen.add(d.index)
-                                    disclosures.append(d)
-                        disclosures.sort(key=lambda d: d.publish_datetime, reverse=True)
+                        ),
+                        client_cls=Kap,
+                    )
+                else:
+                    # Son çare: tüm grupları tara (warmup başarısız olduysa)
+                    logger.warning("Fon grubu bulunamadı (%s), tüm gruplar taranıyor", code)
+                    seen: set[int] = set()
+                    disclosures = []
+                    for grp in _warmup_mod._KAP_FUND_GROUPS:
+                        try:
+                            batch = get_engine().call_kap(
+                                lambda kap, _g=grp, _s=start_dt, _e=end_dt: (
+                                    _fetch_disclosures_chunked(
+                                        kap,
+                                        start_date=_s.isoformat(),
+                                        end_date=_e.isoformat(),
+                                        fund_code=code,
+                                        fund_group=_g,
+                                        subject_oids=subject_oids,
+                                    )
+                                ),
+                                client_cls=Kap,
+                            )
+                        except Exception:
+                            continue
+                        for d in batch:
+                            if d.index not in seen:
+                                seen.add(d.index)
+                                disclosures.append(d)
+                    disclosures.sort(key=lambda d: d.publish_datetime, reverse=True)
 
                 with_attachment = [d for d in disclosures if d.has_attachment]
                 if with_attachment:
@@ -847,8 +881,10 @@ def register(mcp: FastMCP) -> None:
         ]
         latest = with_attachment[report_index]
 
-        with Kap() as kap:
-            attachments = kap.fetch_attachments(latest.index)
+        attachments = get_engine().call_kap(
+            lambda kap: kap.fetch_attachments(latest.index),
+            client_cls=Kap,
+        )
 
         if not attachments:
             return {
@@ -1024,16 +1060,3 @@ def _fetch_disclosures_chunked(
 
     results.sort(key=lambda d: d.publish_datetime, reverse=True)
     return results
-
-
-def _html_to_text(html: str) -> str:
-    """Strip HTML tags and return readable plain text."""
-    html = re.sub(r"<(script|style)[^>]*>.*?</\1>", "", html, flags=re.DOTALL | re.IGNORECASE)
-    html = re.sub(r"<(br|p|div|tr|li)[^>]*>", "\n", html, flags=re.IGNORECASE)
-    html = re.sub(r"<td[^>]*>", "\t", html, flags=re.IGNORECASE)
-    html = re.sub(r"<[^>]+>", "", html)
-    html = html.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-    html = html.replace("&nbsp;", " ").replace("&quot;", '"').replace("&#39;", "'")
-    html = re.sub(r"\n{3,}", "\n\n", html)
-    html = re.sub(r"[ \t]+", " ", html)
-    return html.strip()

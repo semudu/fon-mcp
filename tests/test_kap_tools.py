@@ -174,24 +174,14 @@ class TestGetFundDocument:
         disclosure = _make_disclosure(8001)
         attachment = _make_attachment("portfoy.pdf")
         mock_kap = self._setup_kap_mock([disclosure], [attachment])
+        mock_kap.download_attachment.return_value = b"%PDF-1.4 test content"
 
-        mock_response = MagicMock()
-        mock_response.content = b"%PDF-1.4 test content"
-        mock_response.raise_for_status = MagicMock()
-
-        mock_client = MagicMock()
-        mock_client.__enter__ = MagicMock(return_value=mock_client)
-        mock_client.__exit__ = MagicMock(return_value=False)
-        mock_client.get.return_value = mock_response
-
-        with (
-            patch("fon_mcp.tools.kap.Kap", return_value=mock_kap),
-            patch("fon_mcp.tools.kap.httpx.Client", return_value=mock_client),
-        ):
+        with patch("fon_mcp.tools.kap.Kap", return_value=mock_kap):
             result = tools["get_fund_document"]("THF", "portföy")
 
         assert "error" not in result or "Markdown conversion failed" in result.get("error", "")
         assert result.get("fund_code") == "THF"
+        mock_kap.download_attachment.assert_called_once()
 
     def test_izahname_alias_resolves(self):
         assert DOC_TYPE_ALIASES.get("izahname") == "IZAHNAME"
@@ -289,14 +279,7 @@ class TestKapHardening:
 
     def test_download_attachment_uses_document_cache(self, tools):
         url = "https://www.kap.org.tr/tr/api/file/download/cachetest1"
-        mock_response = MagicMock()
-        mock_response.content = b"dummy"
-        mock_response.raise_for_status = MagicMock()
-
-        mock_client = MagicMock()
-        mock_client.__enter__ = MagicMock(return_value=mock_client)
-        mock_client.__exit__ = MagicMock(return_value=False)
-        mock_client.get.return_value = mock_response
+        mock_kap = _mock_kap_cm("download_attachment", b"dummy")
 
         fake_doc = {
             "pages": ["## Başlık\nİçerik"],
@@ -308,7 +291,7 @@ class TestKapHardening:
         }
 
         with (
-            patch("fon_mcp.tools.kap.httpx.Client", return_value=mock_client),
+            patch("fon_mcp.tools.kap.Kap", return_value=mock_kap),
             patch("fon_mcp.tools.kap.docs.extract_document", return_value=fake_doc) as mock_conv,
         ):
             r1 = tools["download_attachment"](url, filename="test.pdf")
@@ -320,7 +303,7 @@ class TestKapHardening:
         assert r2["page_count"] == 1
         assert r2["outline"] == [{"page": 1, "heading": "## Başlık"}]
         assert "İçerik" in r2["markdown_content"]
-        mock_client.get.assert_called_once()
+        mock_kap.download_attachment.assert_called_once()
         mock_conv.assert_called_once()
 
     def test_get_fund_document_uses_document_cache(self, tools):
@@ -331,15 +314,7 @@ class TestKapHardening:
         mock_kap.__exit__ = MagicMock(return_value=False)
         mock_kap.fetch_fund_disclosures.return_value = [disclosure]
         mock_kap.fetch_attachments.return_value = [attachment]
-
-        mock_response = MagicMock()
-        mock_response.content = b"dummy"
-        mock_response.raise_for_status = MagicMock()
-
-        mock_client = MagicMock()
-        mock_client.__enter__ = MagicMock(return_value=mock_client)
-        mock_client.__exit__ = MagicMock(return_value=False)
-        mock_client.get.return_value = mock_response
+        mock_kap.download_attachment.return_value = b"dummy"
 
         fake_doc = {
             "pages": ["Portföy Raporu", "Sayfa 2 içerik"],
@@ -352,7 +327,6 @@ class TestKapHardening:
 
         with (
             patch("fon_mcp.tools.kap.Kap", return_value=mock_kap),
-            patch("fon_mcp.tools.kap.httpx.Client", return_value=mock_client),
             patch("fon_mcp.tools.kap._warmup_mod._warmup_kap_fund_groups"),
             patch("fon_mcp.tools.kap.docs.extract_document", return_value=fake_doc) as mock_conv,
         ):
@@ -365,7 +339,7 @@ class TestKapHardening:
         assert r2["report_index"] == 0
         assert len(r2["available_reports"]) == 1
         assert "Portföy Raporu" in r2["markdown_content"]
-        mock_client.get.assert_called_once()
+        mock_kap.download_attachment.assert_called_once()
         mock_conv.assert_called_once()
 
     def test_get_fund_document_report_index_selects_previous(self, tools):
@@ -379,14 +353,7 @@ class TestKapHardening:
         mock_kap.__exit__ = MagicMock(return_value=False)
         mock_kap.fetch_fund_disclosures.return_value = [d_new, d_old]
         mock_kap.fetch_attachments.return_value = [_make_attachment("prev.pdf")]
-
-        mock_response = MagicMock()
-        mock_response.content = b"dummy"
-        mock_response.raise_for_status = MagicMock()
-        mock_client = MagicMock()
-        mock_client.__enter__ = MagicMock(return_value=mock_client)
-        mock_client.__exit__ = MagicMock(return_value=False)
-        mock_client.get.return_value = mock_response
+        mock_kap.download_attachment.return_value = b"dummy"
 
         fake_doc = {
             "pages": ["Önceki hafta raporu"],
@@ -399,7 +366,6 @@ class TestKapHardening:
 
         with (
             patch("fon_mcp.tools.kap.Kap", return_value=mock_kap),
-            patch("fon_mcp.tools.kap.httpx.Client", return_value=mock_client),
             patch("fon_mcp.tools.kap._warmup_mod._warmup_kap_fund_groups"),
             patch("fon_mcp.tools.kap.docs.extract_document", return_value=fake_doc),
         ):
@@ -426,16 +392,10 @@ class TestKapHardening:
             "extractor_version": 2,
         }
 
-        mock_response = MagicMock()
-        mock_response.content = b"dummy"
-        mock_response.raise_for_status = MagicMock()
-        mock_client = MagicMock()
-        mock_client.__enter__ = MagicMock(return_value=mock_client)
-        mock_client.__exit__ = MagicMock(return_value=False)
-        mock_client.get.return_value = mock_response
+        mock_kap = _mock_kap_cm("download_attachment", b"dummy")
 
         with (
-            patch("fon_mcp.tools.kap.httpx.Client", return_value=mock_client),
+            patch("fon_mcp.tools.kap.Kap", return_value=mock_kap),
             patch("fon_mcp.tools.kap.docs.extract_document", return_value=fake_doc) as mock_conv,
         ):
             pg = tools["read_document_pages"](url, start_page=2, end_page=2)
@@ -449,7 +409,7 @@ class TestKapHardening:
         assert sr["source"] == "cache"
         assert sr["total_matches"] == 1
         assert sr["matches"][0]["page"] == 2
-        mock_client.get.assert_called_once()
+        mock_kap.download_attachment.assert_called_once()
         mock_conv.assert_called_once()
 
     def test_stale_extractor_version_refreshes_cache(self, tools):
@@ -467,19 +427,26 @@ class TestKapHardening:
             "extractor_version": 2,
         }
 
-        mock_response = MagicMock()
-        mock_response.content = b"dummy"
-        mock_response.raise_for_status = MagicMock()
-        mock_client = MagicMock()
-        mock_client.__enter__ = MagicMock(return_value=mock_client)
-        mock_client.__exit__ = MagicMock(return_value=False)
-        mock_client.get.return_value = mock_response
+        mock_kap = _mock_kap_cm("download_attachment", b"dummy")
 
         with (
-            patch("fon_mcp.tools.kap.httpx.Client", return_value=mock_client),
+            patch("fon_mcp.tools.kap.Kap", return_value=mock_kap),
             patch("fon_mcp.tools.kap.docs.extract_document", return_value=fake_doc),
         ):
             res = tools["download_attachment"](url, filename="old.pdf")
 
         assert res["source"] == "api"
         assert "Yeni tablo | sütun" in res["markdown_content"]
+        mock_kap.download_attachment.assert_called_once()
+
+    def test_get_disclosure_detail_uses_kap_client_and_caches(self, tools):
+        url = "https://www.kap.org.tr/tr/Bildirim/123456"
+        mock_kap = _mock_kap_cm("fetch_disclosure_detail", "Önemli bildirim metni")
+
+        with patch("fon_mcp.tools.kap.Kap", return_value=mock_kap):
+            r1 = tools["get_disclosure_detail"](url)
+            r2 = tools["get_disclosure_detail"](url)
+
+        assert r1 == {"url": url, "content": "Önemli bildirim metni", "source": "api"}
+        assert r2 == {"url": url, "content": "Önemli bildirim metni", "source": "cache"}
+        mock_kap.fetch_disclosure_detail.assert_called_once_with(url, as_text=True)

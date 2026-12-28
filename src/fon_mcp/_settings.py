@@ -39,8 +39,24 @@ def _find_config_file() -> str | None:
 
 class Settings(BaseSettings):
     # --- paths ---
-    db_file: str = "~/.fon-mcp/cache.duckdb"
+    db_file: str = "~/.fon-mcp/market.duckdb"
     attachments_dir: str = "~/.fon-mcp/attachments"
+
+    # --- daemon / server ---
+    host: str = "127.0.0.1"
+    port: int = 8765
+    allowed_hosts: list[str] = []
+
+    # --- rate limits (saniye) ---
+    tefas_min_interval_seconds: float = 10.5
+    kap_min_interval_seconds: float = 1.0
+
+    # --- background sync ---
+    sync_enabled: bool = True
+    sync_heartbeat_seconds: int = 900
+    sync_fund_types: list[str] = ["YAT", "EMK", "BYF"]
+    sync_backfill_days: int = 365
+    sync_bulk_chunk_days: int = 20
 
     # --- github version check ---
     github_repo: str = ""  # örn. "semudu/fon-mcp"; boş bırakılırsa kontrol yapılmaz
@@ -93,3 +109,9 @@ def get() -> Settings:
     if _settings is None:
         _settings = Settings()
     return _settings
+
+
+def reset() -> None:
+    """Clear cached settings instance (mainly for tests)."""
+    global _settings
+    _settings = None

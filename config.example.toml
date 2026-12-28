@@ -9,14 +9,47 @@
 
 # ─── Depolama ────────────────────────────────────────────────────────────────
 
-# DuckDB veritabanı dosyası konumu
-# db_file = "~/.fon-mcp/cache.duckdb"
+# DuckDB piyasa veri ambarı dosyası konumu
+# db_file = "~/.fon-mcp/market.duckdb"
 
 # İndirilen KAP ekleri için dizin
 # attachments_dir = "~/.fon-mcp/attachments"
 
 # İndirilen dosyaları otomatik Markdown'a çevir (PDF, DOCX, XLSX)
 # convert_on_download = true
+
+# ─── Arka Plan Servisi (Daemon) ──────────────────────────────────────────────
+
+# Streamable HTTP dinleme adresi (yalnızca localhost önerilir)
+# host = "127.0.0.1"
+# port = 8765
+# Ev ağı / Docker için ek izin verilen Host başlıkları (örn. ["nas.local:*"])
+# allowed_hosts = []
+
+# ─── Rate Limit Ayarları (saniye) ────────────────────────────────────────────
+
+# İki TEFAS isteği arasındaki minimum bekleme süresi (~6 istek/dk limiti)
+# tefas_min_interval_seconds = 10.5
+
+# İki KAP isteği arasındaki minimum bekleme süresi
+# kap_min_interval_seconds = 1.0
+
+# ─── Arka Plan Senkronizasyon (SyncEngine) ───────────────────────────────────
+
+# Daemon modunda otomatik catch-up senkronizasyonu aktif mi?
+# sync_enabled = true
+
+# Eksik veri kontrolü için heartbeat aralığı (saniye, varsayılan 15 dk)
+# sync_heartbeat_seconds = 900
+
+# Toplu olarak senkronize edilecek TEFAS fon tipleri
+# sync_fund_types = ["YAT", "EMK", "BYF"]
+
+# İlk kurulumda geriye dönük doldurulacak gün sayısı (varsayılan 1 yıl)
+# sync_backfill_days = 365
+
+# Her toplu backfill isteğindeki gün penceresi (TEFAS limiti ~28-30 gün)
+# sync_bulk_chunk_days = 20
 
 # ─── Versiyon kontrolü ───────────────────────────────────────────────────────
 

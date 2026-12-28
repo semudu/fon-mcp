@@ -12,6 +12,7 @@ from tefas_client import Tefas, TefasError
 from tefas_client.exceptions import EmptyResponseError
 
 from fon_mcp import _db as db
+from fon_mcp._engine import get_engine
 from fon_mcp._settings import get as settings
 from fon_mcp._tefas_utils import fetch_with_fallback, to_business_day
 
@@ -223,9 +224,14 @@ def register(mcp: FastMCP) -> None:
         today_str = _today()
         today_dt = date.fromisoformat(today_str)
 
+        engine = get_engine()
         try:
-            with Tefas() as tefas:
-                overview = tefas.fetch_overview(code)
+            overview = engine.singleflight.do(
+                f"overview:{code}",
+                lambda: engine.call_tefas(
+                    lambda tefas: tefas.fetch_overview(code), client_cls=Tefas
+                ),
+            )
         except (EmptyResponseError, TefasError):
             return {
                 "fund_code": code,
@@ -288,6 +294,13 @@ def register(mcp: FastMCP) -> None:
         """
         code = fund_code.strip().upper()
         date_str = target_date or _today()
+
+        if target_date is None:
+            latest_cached = db.allocation_cache_latest(code, cfg.cache_ttl_allocation)
+            if latest_cached is not None:
+                actual_dt, alloc_data = latest_cached
+                logger.debug("Cache hit: allocation_cache_latest %s %s", code, actual_dt)
+                return {"fund_code": code, "date": actual_dt, **alloc_data, "source": "cache"}
 
         cached = db.allocation_cache_get(code, date_str, cfg.cache_ttl_allocation)
         if cached is not None:
@@ -362,8 +375,10 @@ def register(mcp: FastMCP) -> None:
 
             return {"fund_type": fund_type, "types": json.loads(cached_json), "source": "cache"}
 
-        with Tefas() as tefas:
-            types = tefas.fetch_fund_types(fund_type)  # type: ignore[arg-type]
+        types = get_engine().call_tefas(
+            lambda tefas: tefas.fetch_fund_types(fund_type),  # type: ignore[arg-type]
+            client_cls=Tefas,
+        )
 
         result = [{"code": t.code, "name": t.name} for t in types]
         db.cache_set("fund_list_cache", "cache_key", cache_key, result)
@@ -388,8 +403,10 @@ def register(mcp: FastMCP) -> None:
 
             return {"fund_type": fund_type, "founders": json.loads(cached_json), "source": "cache"}
 
-        with Tefas() as tefas:
-            founders = tefas.fetch_founders(fund_type)  # type: ignore[arg-type]
+        founders = get_engine().call_tefas(
+            lambda tefas: tefas.fetch_founders(fund_type),  # type: ignore[arg-type]
+            client_cls=Tefas,
+        )
 
         result = [{"code": f.code, "name": f.name} for f in founders]
         db.cache_set("fund_list_cache", "cache_key", cache_key, result)

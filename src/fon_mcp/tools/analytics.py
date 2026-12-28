@@ -12,6 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from fon_mcp import _db as db
+from fon_mcp._engine import get_engine
 from fon_mcp._settings import get as settings
 from fon_mcp._tefas_utils import fetch_with_fallback, to_business_day
 
@@ -31,26 +32,33 @@ def _ensure_prices(fund_code: str, start_date: str, end_date: str, cfg: Any) -> 
     known_ft = db.lookup_tefas_fund_type(code)
     ft_kwargs: dict[str, Any] = {"fund_type": known_ft} if known_ft else {}
 
+    engine = get_engine()
     fetched_any = False
     for m_start, m_end in missing:
-        start_dt = to_business_day(date.fromisoformat(m_start))
-        end_dt = to_business_day(date.fromisoformat(m_end))
-        funds = fetch_with_fallback(code, start_dt, end_dt, **ft_kwargs)
-        if code not in funds or not funds[code].history:
-            continue
-        rows = [
-            {
-                "date": h.date.isoformat(),
-                "price": h.price,
-                "portfolio_size": h.market_cap,
-                "share_count": h.number_of_shares,
-                "person_count": h.number_of_investors,
-            }
-            for h in funds[code].history
-            if h.price is not None and h.price > 0
-        ]
-        if rows:
-            db.price_cache_set(code, rows, start_date=m_start, end_date=m_end, fund_type=known_ft)
+
+        def _fetch_part(_s: str = m_start, _e: str = m_end) -> bool:
+            s_dt = to_business_day(date.fromisoformat(_s))
+            e_dt = to_business_day(date.fromisoformat(_e))
+            funds = fetch_with_fallback(code, s_dt, e_dt, **ft_kwargs)
+            if code not in funds or not funds[code].history:
+                return False
+            rows = [
+                {
+                    "date": h.date.isoformat(),
+                    "price": h.price,
+                    "portfolio_size": h.market_cap,
+                    "share_count": h.number_of_shares,
+                    "person_count": h.number_of_investors,
+                }
+                for h in funds[code].history
+                if h.price is not None and h.price > 0
+            ]
+            if rows:
+                db.price_cache_set(code, rows, start_date=_s, end_date=_e, fund_type=known_ft)
+                return True
+            return False
+
+        if engine.singleflight.do(f"ensure_prices:{code}:{m_start}:{m_end}", _fetch_part):
             fetched_any = True
 
     with db.cursor() as con:

@@ -2,7 +2,7 @@
 
 **Model Context Protocol (MCP) sunucusu — Türk yatırım fonu verileri (TEFAS + KAP)**
 
-LLM'lerin [TEFAS](https://www.tefas.gov.tr) ve [KAP](https://www.kap.org.tr) verilerine doğrudan erişmesini sağlar. Fon fiyat geçmişi, portföy dağılımı, performans metrikleri, yatırımcı akış analizi ve KAP bildirimleri için 26 MCP aracı içerir. Tüm veriler yerel DuckDB cache'inde saklanır; tekrar sorgularda API çağrısı yapılmaz.
+LLM'lerin [TEFAS](https://www.tefas.gov.tr) ve [KAP](https://www.kap.org.tr) verilerine doğrudan erişmesini sağlar. Fon fiyat geçmişi, portföy dağılımı, performans metrikleri, yatırımcı akış analizi, KAP bildirimleri ve arka plan veri ambarı senkronizasyonu için **29 MCP aracı** ve **4 MCP resource** içerir. Tüm veriler yerel DuckDB veri ambarında (`~/.fon-mcp/market.duckdb`) saklanır.
 
 ---
 
@@ -44,11 +44,54 @@ LLM'lerin [TEFAS](https://www.tefas.gov.tr) ve [KAP](https://www.kap.org.tr) ver
 | `analyze_investor_flow` | Dönemsel yatırımcı sayısı ve AUM değişim analizi |
 | `rank_by_investor_flow` | Fonları yatırımcı/AUM akışına göre sıralama |
 
-### Admin (2 araç)
+### Admin & Senkronizasyon (5 araç)
 | Araç | Açıklama |
 |------|----------|
 | `get_cache_status` | DuckDB tablo satır sayıları ve dosya boyutu |
 | `refresh_fund` | Bir fonun cache verisini temizle ve yeniden çek |
+| `get_sync_status` | Veri ambarı güncellik durumu, backfill yüzdesi ve rate-limiter metrikleri |
+| `trigger_sync` | Manuel senkronizasyon tetikle (`tail`, `watchlist`, `backfill`, `all` veya tek fon) |
+| `manage_watchlist` | Takip listesini yönet (`list`, `add`, `remove`) — geçmiş dağılım ve KAP bildirimleri otomatik taze tutulur |
+
+### MCP Resources (4 resource)
+- `fon://cache/status` — tablo satır sayıları ve dosya boyutu
+- `fon://sync/status` — `SyncEngine` ilerleme ve rate-limiter durumu
+- `fon://kap/subjects` — KAP bildirim konuları ve doğal dil takma adları
+- `fon://tefas/fund-types/{fund_type}` — önbellekteki TEFAS şemsiye fon türleri
+
+---
+
+## Yerel Daemon Modu (v2) — Streamable HTTP & Akıllı `stdio` Köprüsü
+
+Aynı anda birden fazla sohbet/IDE penceresinin **tek DuckDB bağlantısını** kilit çakışması olmadan paylaşması ve verilerin arka planda güncel tutulması için `fon-mcp` artık yerel bir daemon olarak çalışabilir:
+
+```bash
+# Streamable HTTP servisini başlat (varsayılan: http://127.0.0.1:8765/mcp)
+fon-mcp serve
+
+# Durumu kontrol et (daemon açıksa HTTP üzerinden, kapalıysa yerelden)
+fon-mcp status
+
+# Manuel senkronizasyon tetikle
+fon-mcp sync --mode tail
+fon-mcp sync --fund AAK
+```
+
+- **Otomatik `stdio ↔ HTTP` köprüsü:** `fon-mcp` (veya `fon-mcp stdio`) başlatıldığında önce `http://127.0.0.1:8765/health` kontrolü yapar. Daemon açıksa şeffaf bir `stdio ↔ Streamable HTTP` köprüsü olarak bağlanır; kapalıysa otomatik standalone modda çalışır (`--standalone` ile zorlanabilir).
+- **Durum güdümlü catch-up (`SyncEngine`):** Bilgisayar uzun süre kapalı kalsa bile açıldığında eksik son günleri (`tail`) ve son gün toplu dağılımları çeker, ardından takip listesini (`watchlist`) günceller ve boşta kaldığında `LOW` öncelikle 1 yıllık geçmişi adım adım doldurur.
+- **Kontrol uçları (localhost):** `GET /health`, `GET /api/status`, `GET /api/sync/status`, `POST /api/sync/trigger`, `GET|POST /api/watchlist`, `DELETE /api/watchlist/{fund_code}`.
+
+Streamable HTTP destekleyen istemcilerde doğrudan URL de kullanılabilir:
+
+```json
+{
+  "mcpServers": {
+    "fon-mcp": {
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
 
 ---
 
@@ -96,21 +139,42 @@ uv sync
 uv run fon-mcp
 ```
 
-### Yöntem 4 — Docker
+### Yöntem 4 — Docker / Podman (Arka Plan Servisi)
 
-```bash
-docker run -i --rm \
-  -v fon_mcp_data:/data \
-  ghcr.io/semudu/fon-mcp
-```
+v2 Streamable HTTP daemon'u **kişisel bilgisayar, ev sunucusu veya NAS** üzerinde kalıcı olarak çalıştırmak için en temiz yoldur. Port yalnızca yerel `127.0.0.1`'e bağlanır; tüm MCP istemcileri tek bir `market.duckdb` veri ambarını kilit çakışması olmadan paylaşır.
 
-#### Docker Compose
+#### Docker Compose / Podman Compose (önerilen)
 
 ```bash
 git clone https://github.com/semudu/fon-mcp
 cd fon-mcp
-docker compose up --build
+
+# Docker
+docker compose up -d --build
+
+# veya Podman
+podman compose up -d --build
 ```
+
+#### Tek komutla Docker / Podman
+
+```bash
+docker run -d --name fon-mcp --restart unless-stopped \
+  -p 127.0.0.1:8765:8765 \
+  -v fon_mcp_data:/data \
+  ghcr.io/semudu/fon-mcp
+```
+
+Servis kalktığında:
+- **MCP uç noktası:** `http://127.0.0.1:8765/mcp`
+- **Sağlık kontrolü:** `http://127.0.0.1:8765/health`
+- **Durum & manuel sync:**
+  ```bash
+  docker exec fon-mcp uv run --no-sync fon-mcp status
+  docker exec fon-mcp uv run --no-sync fon-mcp sync --mode tail
+  ```
+
+> **Not (WAF / IP sınırı):** TEFAS ve KAP veri merkezi IP'lerine (AWS, Hetzner, GCP vb.) `403`/`503` engeli uygulayabilir. Docker/Podman kurulumunu bulut VPS yerine kişisel bilgisayarınızda veya ev ağınızdaki bir cihazda çalıştırmanız önerilir. Ev ağı içindeki farklı bir hostname ile erişecekseniz `FON_MCP_ALLOWED_HOSTS='["nas.local:*"]'` ayarını ekleyebilirsiniz.
 
 `docker-compose.yml` içinde ortam değişkenleriyle yapılandırabilirsiniz:
 

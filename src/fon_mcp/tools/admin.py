@@ -10,11 +10,15 @@ from mcp.types import ToolAnnotations
 from tefas_client import Tefas
 
 from fon_mcp import _db as db
+from fon_mcp._engine import get_engine
 from fon_mcp._tefas_utils import fetch_with_fallback
 
 logger = logging.getLogger(__name__)
 
 _READ_ONLY_LOCAL = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False)
+_WRITE_LOCAL_ONLY = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False
+)
 _REFRESH = ToolAnnotations(
     readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
 )
@@ -55,8 +59,10 @@ def register(mcp: FastMCP) -> None:
         # Refresh snapshot
         snapshot_ok = False
         try:
-            with Tefas() as tefas:
-                overview = tefas.fetch_overview(code)
+            overview = get_engine().call_tefas(
+                lambda tefas: tefas.fetch_overview(code),
+                client_cls=Tefas,
+            )
             snapshot_data = {
                 "fund_code": code,
                 "title": overview.title,
@@ -110,4 +116,99 @@ def register(mcp: FastMCP) -> None:
             "price_days_fetched": price_days,
             "start_date": start_date.isoformat(),
             "end_date": end_date.isoformat(),
+        }
+
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
+    def get_sync_status() -> dict:
+        """Veri ambarı senkronizasyon durumunu, backfill yüzdesini ve rate-limit metriklerini döndürür.
+
+        Returns:
+            {running, sync_enabled, current_phase, current_scope, cycles_completed,
+             coverage, datasets, watchlist, rate_limiters}
+        """
+        return get_engine().sync.status()
+
+    @mcp.tool(annotations=_REFRESH)
+    def trigger_sync(
+        mode: str = "tail",
+        fund_code: str | None = None,
+        background: bool = False,
+    ) -> dict:
+        """Manuel senkronizasyon tetikler (tüm piyasa veya tek fon için).
+
+        Args:
+            mode: "tail" (eksik son günler + son dağılım), "watchlist" (takip listesi),
+                "backfill" (1 adım geriye dönük doldurma) veya "all".
+            fund_code: Verilirse yalnızca o fonun fiyat, dağılım geçmişi ve KAP bildirimleri güncellenir.
+            background: True ise arka plan sync döngüsünü başlatır/uyandırır ve hemen döner.
+        """
+        eff_mode = mode.strip().lower()
+        if eff_mode not in {"tail", "watchlist", "backfill", "all"}:
+            return {
+                "error": f"Geçersiz mode: '{mode}'. Geçerli değerler: tail, watchlist, backfill, all."
+            }
+
+        engine = get_engine()
+        if background and fund_code is None:
+            started = engine.sync.start()
+            if not started:
+                engine.sync.wake()
+            return {
+                "triggered": True,
+                "background": True,
+                "mode": eff_mode,
+                "running": engine.sync.is_running(),
+            }
+
+        max_chunks = 1 if eff_mode in {"backfill", "all"} else None
+        return engine.sync.run_once(
+            mode=eff_mode,
+            fund_code=fund_code,
+            max_backfill_chunks=max_chunks,
+        )
+
+    @mcp.tool(annotations=_WRITE_LOCAL_ONLY)
+    def manage_watchlist(
+        action: str,
+        fund_code: str | None = None,
+        priority: int = 1,
+        notes: str = "",
+    ) -> dict:
+        """Takip edilen fon listesini yönetir (geçmiş dağılım ve KAP bildirimleri otomatik taze tutulur).
+
+        Args:
+            action: "list", "add" veya "remove".
+            fund_code: "add" ve "remove" için zorunlu TEFAS fon kodu (örn. "AAK").
+            priority: Öncelik değeri (yüksek sayı önce senkronize edilir, varsayılan 1).
+            notes: Opsiyonel kullanıcı notu.
+        """
+        act = action.strip().lower()
+        if act == "list":
+            items = db.watchlist_list()
+            return {"action": "list", "watchlist": items, "count": len(items)}
+
+        if act not in {"add", "remove"}:
+            return {"error": f"Geçersiz action: '{action}'. Geçerli değerler: list, add, remove."}
+
+        if not fund_code or not fund_code.strip():
+            return {"error": f"'{act}' işlemi için fund_code zorunludur."}
+
+        code = fund_code.strip().upper()
+        if act == "add":
+            item = db.watchlist_add(code, priority=priority, notes=notes)
+            engine = get_engine()
+            if engine.sync.is_running():
+                engine.sync.wake()
+            return {
+                "action": "add",
+                "item": item,
+                "count": len(db.watchlist_list()),
+            }
+
+        removed = db.watchlist_remove(code)
+        return {
+            "action": "remove",
+            "fund_code": code,
+            "removed": removed,
+            "count": len(db.watchlist_list()),
         }

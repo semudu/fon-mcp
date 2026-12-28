@@ -1,15 +1,22 @@
-"""fon-mcp FastMCP server — Türk yatırım fonları için MCP araç sunucusu."""
+"""fon-mcp FastMCP server, factory, and CLI (stdio / bridge / serve / status / sync)."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import sys
+from datetime import date, timedelta
+from typing import Any
 
+import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 from fon_mcp import _db as db
 from fon_mcp import warmup
+from fon_mcp._bridge import daemon_base_url, probe_daemon, run_stdio_bridge
+from fon_mcp._engine import FonEngine, get_engine, set_engine
 from fon_mcp._settings import get as settings
 from fon_mcp._version_check import check_in_background
 from fon_mcp.tools import admin, analytics, kap, tefas
@@ -21,9 +28,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-mcp = FastMCP(
-    "fon-mcp",
-    instructions="""
+_SERVER_INSTRUCTIONS = """
 Bu sunucu Türkiye'deki yatırım fonlarına (TEFAS) ve KAP bildirimlerine erişim sağlar.
 
 ## VERİ KAYNAKLARI
@@ -85,6 +90,11 @@ Bu sunucu Türkiye'deki yatırım fonlarına (TEFAS) ve KAP bildirimlerine eriş
 → `analyze_investor_flow(fund_code, start_date, end_date)` — AUM ve yatırımcı değişimi
 → `rank_by_investor_flow(period_days=30)` — en çok/az kazanan fonlar
 
+### Veri ambarı senkronizasyon ve takip listesi
+→ `get_sync_status()` — veri ambarı güncellik durumu, backfill yüzdesi ve rate-limit durumu
+→ `trigger_sync(mode="tail", fund_code=None, background=False)` — manuel tazeleme veya tek fon senkronizasyonu
+→ `manage_watchlist(action="list|add|remove", fund_code=...)` — takip edilen fonların geçmiş dağılım ve KAP bildirimlerini taze tutar
+
 ## DOĞRU ARAÇ SEÇİMİ
 
 | Kullanıcı sorusu | Doğru araç |
@@ -107,12 +117,14 @@ Bu sunucu Türkiye'deki yatırım fonlarına (TEFAS) ve KAP bildirimlerine eriş
 - Tarihler her zaman YYYY-MM-DD formatında verilmeli.
 - `get_fund_document` başarısız olursa (belge bulunamadı), `days_back` parametresini artırın.
 - KAP fon kodu (örn. "THF") ile TEFAS fon kodu (örn. "THF") genellikle aynıdır.
-- Veriler DuckDB cache'inde saklanır; aynı sorgu tekrarlandığında API'ye gidilmez.
-""",
-)
+- Veriler DuckDB veri ambarında (`market.duckdb`) saklanır; aynı sorgu tekrarlandığında API'ye gidilmez.
+"""
+
+# Backward-compatible module-level FastMCP instance
+mcp = FastMCP("fon-mcp", instructions=_SERVER_INSTRUCTIONS)
 
 
-def _register_resources(target_mcp: FastMCP, cfg) -> None:
+def _register_resources(target_mcp: FastMCP, cfg: Any) -> None:
     """Salt-okunur MCP resource'larını kaydeder."""
 
     @target_mcp.resource(
@@ -159,29 +171,20 @@ def _register_resources(target_mcp: FastMCP, cfg) -> None:
             }
         return json.dumps(payload, ensure_ascii=False, indent=2)
 
-
-def main() -> None:
-    cfg = settings()
-
-    logger.info("fon-mcp başlatılıyor — DB: %s", cfg.db_file)
-    db.init(cfg.db_file)
-
-    check_in_background(cfg.github_repo)
-
-    tefas.register(mcp)
-    kap.register(mcp)
-    analytics.register(mcp)
-    admin.register(mcp)
-    _register_resources(mcp, cfg)
-
-    warmup.run_in_background(cfg)
-
-    logger.info(
-        "Araçlar yüklendi. TEFAS: 6 | KAP: 9 | Analitik: 9 | Admin: 2 | Toplam: 26 | Resources: 3"
+    @target_mcp.resource(
+        "fon://sync/status",
+        name="sync_status",
+        description="SyncEngine güncellik durumu, backfill ilerlemesi ve rate-limiter metrikleri.",
+        mime_type="application/json",
     )
+    def sync_status_resource() -> str:
+        return json.dumps(get_engine().sync.status(), ensure_ascii=False, indent=2)
 
-    # --- MCP Prompts: common workflow templates ---
-    @mcp.prompt()
+
+def _register_prompts(target_mcp: FastMCP) -> None:
+    """Yaygın iş akışı şablonlarını MCP prompt olarak kaydeder."""
+
+    @target_mcp.prompt()
     def portfoy_raporu(fon_kodu: str) -> str:
         """Bir fonun en son KAP portföy dağılım raporunu getirip yorumlar."""
         return (
@@ -190,7 +193,7 @@ def main() -> None:
             f"Rapordaki varlık sınıfları, ağırlıklar ve dikkat çeken değişiklikler hakkında yorum yap."
         )
 
-    @mcp.prompt()
+    @target_mcp.prompt()
     def izahname_ozet(fon_kodu: str) -> str:
         """Bir fonun KAP izahnamesini getirir ve temel maddeleri özetler."""
         return (
@@ -199,11 +202,9 @@ def main() -> None:
             f"kısa bir özet çıkar."
         )
 
-    @mcp.prompt()
+    @target_mcp.prompt()
     def son_bildirimler(fon_kodu: str, gun: int = 90) -> str:
         """Bir fonun son N günlük KAP bildirimlerini listeler ve önemli olanları öne çıkarır."""
-        from datetime import date, timedelta
-
         end = date.today().isoformat()
         start = (date.today() - timedelta(days=gun)).isoformat()
         return (
@@ -212,7 +213,7 @@ def main() -> None:
             f"ve portföy bildirimleri gibi önemli gelişmeleri vurgula."
         )
 
-    @mcp.prompt()
+    @target_mcp.prompt()
     def performans_analizi(fon_kodu: str, baslangic: str, bitis: str) -> str:
         """Bir fon için kapsamlı performans analizi yapar."""
         return (
@@ -224,7 +225,202 @@ def main() -> None:
             f"Sonuçları yorumla ve risk-getiri dengesi hakkında değerlendirme yap."
         )
 
-    mcp.run()
+
+def create_mcp_server(
+    engine: FonEngine | None = None,
+    *,
+    host: str | None = None,
+    port: int | None = None,
+) -> FastMCP:
+    """Create a configured ``FastMCP`` instance bound to *engine*.
+
+    Reusable both by standalone ``fon-mcp`` and by companion apps (e.g.
+    ``fonekstra``) embedding ``fon-mcp`` in-process.
+    """
+    eng = engine or get_engine()
+    if engine is not None:
+        set_engine(eng)
+
+    allowed_hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*", *eng.cfg.allowed_hosts]
+    allowed_origins = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
+
+    target = FastMCP(
+        "fon-mcp",
+        instructions=_SERVER_INSTRUCTIONS,
+        host=host or eng.cfg.host,
+        port=port or eng.cfg.port,
+        transport_security=security,
+    )
+    tefas.register(target)
+    kap.register(target)
+    analytics.register(target)
+    admin.register(target)
+    _register_resources(target, eng.cfg)
+    _register_prompts(target)
+    logger.info(
+        "Araçlar yüklendi. TEFAS: 6 | KAP: 9 | Analitik: 9 | Admin: 5 | Toplam: 29 | Resources: 4"
+    )
+    return target
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="fon-mcp",
+        description="Türk yatırım fonları (TEFAS + KAP) yerel veri ambarı ve MCP sunucusu.",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    p_stdio = sub.add_parser("stdio", help="stdio MCP (daemon açıksa HTTP köprüsü olarak çalışır)")
+    p_stdio.add_argument(
+        "--standalone", action="store_true", help="Daemon köprüsünü atla, yerel DB ile çalış"
+    )
+    p_stdio.add_argument(
+        "--url", default=None, help="Daemon temel URL (örn. http://127.0.0.1:8765)"
+    )
+
+    p_serve = sub.add_parser("serve", help="Streamable HTTP arka plan servisini başlat")
+    p_serve.add_argument("--host", default=None, help="Dinleme adresi (varsayılan config.host)")
+    p_serve.add_argument("--port", type=int, default=None, help="Port (varsayılan config.port)")
+    p_serve.add_argument("--no-sync", action="store_true", help="Arka plan SyncEngine başlatma")
+    p_serve.add_argument("--no-warmup", action="store_true", help="Başlangıç lookup warmup atla")
+
+    p_status = sub.add_parser("status", help="Veri ambarı ve daemon durumunu JSON olarak yazdır")
+    p_status.add_argument("--url", default=None, help="Daemon temel URL")
+
+    p_sync = sub.add_parser("sync", help="Manuel senkronizasyon tetikle")
+    p_sync.add_argument(
+        "--mode",
+        choices=("tail", "watchlist", "backfill", "all"),
+        default="tail",
+        help="Senkronizasyon modu (varsayılan: tail)",
+    )
+    p_sync.add_argument("--fund", default=None, help="Tek bir fon kodu için hedefli senkronizasyon")
+    p_sync.add_argument(
+        "--background", action="store_true", help="Daemon arka planında çalıştırıp hemen dön"
+    )
+    p_sync.add_argument("--url", default=None, help="Daemon temel URL")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if not raw_args or (raw_args[0].startswith("-") and raw_args[0] not in {"-h", "--help"}):
+        raw_args = ["stdio", *raw_args]
+
+    parser = _build_parser()
+    args = parser.parse_args(raw_args)
+
+    cfg = settings()
+    base_url = (getattr(args, "url", None) or daemon_base_url(cfg.host, cfg.port)).rstrip("/")
+
+    if args.command == "serve":
+        import uvicorn
+
+        from fon_mcp._http import create_http_app
+
+        eff_host = args.host or cfg.host
+        eff_port = args.port or cfg.port
+        engine = get_engine()
+        logger.info("fon-mcp daemon başlatılıyor — http://%s:%d/mcp", eff_host, eff_port)
+        app = create_http_app(
+            engine,
+            start_sync=not args.no_sync,
+            run_warmup=not args.no_warmup,
+        )
+        uvicorn.run(app, host=eff_host, port=eff_port, log_level="info")
+        return
+
+    if args.command == "status":
+        if probe_daemon(base_url, timeout=1.0) is not None:
+            resp = httpx.get(f"{base_url}/api/status", timeout=15.0)
+            resp.raise_for_status()
+            payload = {**resp.json(), "daemon_running": True, "daemon_url": base_url}
+        else:
+            engine = get_engine()
+            try:
+                engine.open()
+            except Exception as exc:
+                print(
+                    json.dumps(
+                        {
+                            "daemon_running": False,
+                            "daemon_url": base_url,
+                            "error": f"Veritabanı şu an kilitli (daemon açılıyor olabilir): {exc}",
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                sys.exit(1)
+            try:
+                payload = {**engine.status(), "daemon_running": False, "daemon_url": base_url}
+            finally:
+                engine.close()
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if args.command == "sync":
+        if probe_daemon(base_url, timeout=1.0) is not None:
+            body = {
+                "mode": args.mode,
+                "fund_code": args.fund,
+                "background": bool(args.background),
+            }
+            resp = httpx.post(f"{base_url}/api/sync/trigger", json=body, timeout=120.0)
+            resp.raise_for_status()
+            print(json.dumps(resp.json(), ensure_ascii=False, indent=2))
+        else:
+            engine = get_engine()
+            try:
+                engine.open()
+            except Exception as exc:
+                print(
+                    json.dumps(
+                        {
+                            "daemon_running": False,
+                            "daemon_url": base_url,
+                            "error": f"Veritabanı şu an kilitli (daemon açılıyor olabilir): {exc}",
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                sys.exit(1)
+            try:
+                max_chunks = 1 if args.mode in {"backfill", "all"} else None
+                result = engine.sync.run_once(
+                    mode=args.mode,
+                    fund_code=args.fund,
+                    max_backfill_chunks=max_chunks,
+                )
+            finally:
+                engine.close()
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+
+    # Default: stdio (smart bridge if daemon is alive, else standalone)
+    if not args.standalone and probe_daemon(base_url) is not None:
+        mcp_url = f"{base_url}/mcp"
+        logger.info("Çalışan fon-mcp daemon tespit edildi; stdio köprüsü kuruluyor → %s", mcp_url)
+        run_stdio_bridge(mcp_url)
+        return
+
+    engine = get_engine()
+    logger.info("fon-mcp standalone başlatılıyor — DB: %s", engine.cfg.db_file)
+    engine.open()
+    try:
+        check_in_background(engine.cfg.github_repo)
+        server_mcp = create_mcp_server(engine)
+        warmup.run_in_background(engine.cfg)
+        server_mcp.run(transport="stdio")
+    finally:
+        engine.close()
 
 
 if __name__ == "__main__":
