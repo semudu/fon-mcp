@@ -6,6 +6,7 @@ import logging
 from datetime import date, timedelta
 from typing import Any
 
+from kap_client import Kap
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from tefas_client import Tefas, TefasError
@@ -28,6 +29,157 @@ def _today() -> str:
 def _normalize_tr(text: str) -> str:
     """Türkçe büyük/küçük harf duyarsız karşılaştırma için normalize eder."""
     return text.replace("İ", "i").replace("I", "ı").lower()
+
+
+def _parse_tr_float(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    s = str(raw).strip().replace("%", "").strip()
+    if not s:
+        return None
+    if "." in s and "," in s:
+        s = (
+            s.replace(".", "").replace(",", ".")
+            if s.rfind(",") > s.rfind(".")
+            else s.replace(",", "")
+        )
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _clean_text(raw: Any, max_len: int) -> str | None:
+    if raw is None:
+        return None
+    s = " ".join(str(raw).split()).strip()
+    if not s or (s.startswith("$") and len(s) <= 5):
+        return None
+    return s[:max_len]
+
+
+def _extract_kap_metadata(info: dict[str, Any]) -> dict[str, Any]:
+    """Extract normalized fee, benchmark, strategy, and manager fields from KAP general info."""
+    out: dict[str, Any] = {
+        "founder": None,
+        "manager": None,
+        "management_fee_annual": None,
+        "management_fee_daily": None,
+        "performance_fee_pct": None,
+        "entry_commission_pct": None,
+        "exit_commission_pct": None,
+        "benchmark": None,
+        "threshold": None,
+        "strategy": None,
+        "trading_hours": None,
+        "interest_content": None,
+        "portfolio_managers": [],
+    }
+    if not info:
+        return out
+
+    founder_obj = info.get("Kurucunun Ünvanı")
+    if isinstance(founder_obj, dict) and founder_obj.get("value"):
+        out["founder"] = str(founder_obj["value"]).strip()
+
+    mgr_org_obj = info.get("Portföy Yöneticisi Kuruluş")
+    if isinstance(mgr_org_obj, dict) and isinstance(mgr_org_obj.get("value"), list):
+        first = mgr_org_obj["value"][0] if mgr_org_obj["value"] else None
+        if isinstance(first, dict) and first.get("portfoyYoneticisiKurulusunTicaretUnvani"):
+            out["manager"] = str(first["portfoyYoneticisiKurulusunTicaretUnvani"]).strip()
+
+    fee_obj = info.get("Fon Yönetim Ücreti Oranı ve Giriş-Çıkış Komisyonları")
+    if isinstance(fee_obj, dict) and isinstance(fee_obj.get("value"), list) and fee_obj["value"]:
+        fv = fee_obj["value"][0]
+        if isinstance(fv, dict):
+            annual = (
+                fv.get("uygulananYonetimUcretiOranYillikYuzde")
+                or fv.get("uygulananYonetimUcretiOraniYillikYuzde")
+                or fv.get("ictuzukteYerAlanYonetimUcretiOraniYillikYuzde")
+            )
+            daily = fv.get("uygulananYonetimUcretiOraniGunlukYuzde") or fv.get(
+                "ictuzukteYerAlanYonetimUcretiOraniGunlukYuzde"
+            )
+            out["management_fee_annual"] = _parse_tr_float(annual)
+            out["management_fee_daily"] = _parse_tr_float(daily)
+            out["performance_fee_pct"] = _parse_tr_float(fv.get("performansUcretiOrani"))
+            out["entry_commission_pct"] = _parse_tr_float(fv.get("girisKomisyonu"))
+            out["exit_commission_pct"] = _parse_tr_float(fv.get("cikisKomisyonu"))
+
+    bm_obj = info.get("Fon Karşılaştırma Ölçütü")
+    if isinstance(bm_obj, dict) and isinstance(bm_obj.get("value"), list) and bm_obj["value"]:
+        parts = []
+        for b in bm_obj["value"]:
+            if isinstance(b, dict) and b.get("karsilastirmaOlcutu"):
+                ratio = b.get("karsilastirmaOlcutununOrani")
+                label = str(b["karsilastirmaOlcutu"]).strip()
+                parts.append(f"{label} (%{ratio})" if ratio else label)
+        if parts:
+            out["benchmark"] = " + ".join(parts)
+
+    th_obj = info.get("Eşik Değer")
+    if isinstance(th_obj, dict):
+        tv = th_obj.get("value")
+        if isinstance(tv, str):
+            out["threshold"] = _clean_text(tv, 500)
+        elif isinstance(tv, list) and tv:
+            th_parts = []
+            for item in tv:
+                if isinstance(item, dict):
+                    label = (
+                        item.get("esikDeger")
+                        or item.get("karsilastirmaOlcutu")
+                        or item.get("aciklama")
+                    )
+                    ratio = item.get("esikDegerOrani") or item.get("oran")
+                    if label:
+                        lbl = str(label).strip()
+                        th_parts.append(f"{lbl} (%{ratio})" if ratio else lbl)
+            if th_parts:
+                out["threshold"] = " + ".join(th_parts)
+
+    strat_obj = info.get("Fonun Yatırım Amacı veya Stratejisi")
+    if (
+        isinstance(strat_obj, dict)
+        and isinstance(strat_obj.get("value"), list)
+        and strat_obj["value"]
+    ):
+        sv = strat_obj["value"][0]
+        if isinstance(sv, dict):
+            out["strategy"] = _clean_text(sv.get("fonunYatirimAmaci"), 2000)
+
+    tr_obj = info.get("Temel Alım Satım Bilgileri")
+    if isinstance(tr_obj, dict) and isinstance(tr_obj.get("value"), list) and tr_obj["value"]:
+        tv0 = tr_obj["value"][0]
+        if isinstance(tv0, dict):
+            out["trading_hours"] = _clean_text(tv0.get("alimSatimSaatleri"), 1000)
+
+    int_obj = info.get("Fonun Faiz İçeriği")
+    if isinstance(int_obj, dict):
+        out["interest_content"] = _clean_text(int_obj.get("value"), 200)
+
+    pm_obj = info.get("Fon Portföy Yöneticileri")
+    if isinstance(pm_obj, dict) and isinstance(pm_obj.get("value"), list):
+        managers = []
+        for m in pm_obj["value"]:
+            if isinstance(m, dict) and m.get("adSoyad"):
+                entry: dict[str, Any] = {
+                    "name": str(m["adSoyad"]).strip(),
+                    "appointed_date": m.get("goreveAtanmaTarihi"),
+                    "experience_years": m.get("spTecrubesi"),
+                }
+                if m.get("sonYaptigiIsler"):
+                    entry["recent_roles"] = _clean_text(m.get("sonYaptigiIsler"), 400)
+                if m.get("sahipOlunanLisanslar"):
+                    entry["licenses"] = _clean_text(m.get("sahipOlunanLisanslar"), 200)
+                managers.append(entry)
+        out["portfolio_managers"] = managers
+
+    return out
 
 
 def _history_to_dict(h: Any) -> dict:
@@ -496,3 +648,97 @@ def register(mcp: FastMCP) -> None:
 
         result.sort(key=lambda x: x.get("portfolio_size") or 0, reverse=True)
         return {"funds": result, "count": len(result), "source": source}
+
+    @mcp.tool(annotations=_READ_ONLY)
+    def get_fund_profile(fund_code: str, refresh: bool = False) -> dict:
+        """Bir fonun profil ve KAP genel bilgilerini birleştirerek döndürür.
+
+        TEFAS profilinden ISIN, risk değeri (1–7), alış/satış valörü ve KAP linki;
+        KAP genel bilgilerinden yıllık/günlük yönetim ücreti, kurucu, yönetici,
+        karşılaştırma ölçütü ve portföy yöneticileri alınarak `fund_metadata`
+        tablosunda önbelleklenir.
+
+        Args:
+            fund_code: TEFAS fon kodu (örn. "AFT", "MAC", "PPN").
+            refresh: True ise cache'i atlayıp yeniden çeker.
+        """
+        code = fund_code.strip().upper()
+        if not refresh:
+            cached = db.fund_metadata_get(code, cfg.cache_ttl_fund_list)
+            if cached is not None:
+                return {**cached, "source": "cache"}
+
+        engine = get_engine()
+        details = None
+        overview = None
+        try:
+            details = engine.call_tefas(lambda t: t.fetch_details(code), client_cls=Tefas)
+        except Exception as exc:
+            logger.warning("TEFAS fetch_details failed for %s: %s", code, exc)
+
+        try:
+            overview = engine.call_tefas(lambda t: t.fetch_overview(code), client_cls=Tefas)
+        except Exception as exc:
+            logger.warning("TEFAS fetch_overview failed for %s: %s", code, exc)
+
+        if details is None and overview is None:
+            return {
+                "fund_code": code,
+                "error": "fund_not_found",
+                "message": f"'{code}' fonu için TEFAS profil veya özet bilgisi alınamadı.",
+                "source": "api",
+            }
+
+        title = getattr(overview, "title", None) or getattr(details, "title", None) or ""
+        kap_link = getattr(details, "kap_link", None) if details is not None else None
+        raw_risk = getattr(details, "risk_value", None) if details is not None else None
+        try:
+            risk_value = int(raw_risk) if raw_risk not in (None, "") else None
+        except (TypeError, ValueError):
+            risk_value = None
+
+        kap_meta: dict[str, Any] = {
+            "founder": None,
+            "manager": None,
+            "management_fee_annual": None,
+            "management_fee_daily": None,
+            "performance_fee_pct": None,
+            "entry_commission_pct": None,
+            "exit_commission_pct": None,
+            "benchmark": None,
+            "threshold": None,
+            "strategy": None,
+            "trading_hours": None,
+            "interest_content": None,
+            "portfolio_managers": [],
+        }
+        slug = ""
+        if kap_link and "/genel/" in str(kap_link):
+            slug = str(kap_link).split("/genel/", 1)[1].strip("/")
+        if not slug:
+            slug = db.lookup_fund_permalink(code) or ""
+        if slug:
+            try:
+                info = engine.call_kap(
+                    lambda k, _s=slug: k.fetch_fund_general_info(_s),
+                    client_cls=Kap,
+                )
+                kap_meta = _extract_kap_metadata(info)
+            except Exception as exc:
+                logger.warning("KAP general info failed for %s (%s): %s", code, slug, exc)
+
+        profile: dict[str, Any] = {
+            "fund_code": code,
+            "isin": getattr(details, "isin", None) if details is not None else None,
+            "title": title,
+            "category": getattr(overview, "category", None) if overview is not None else None,
+            "is_equity_intensive": "HİSSE SENEDİ YOĞUN" in title.upper(),
+            "risk_value": risk_value,
+            "buy_valor": getattr(details, "buy_valor", None) if details is not None else None,
+            "sell_valor": getattr(details, "sell_valor", None) if details is not None else None,
+            "tefas_status": getattr(details, "tefas_status", None) if details is not None else None,
+            "kap_link": kap_link,
+            **kap_meta,
+        }
+        db.fund_metadata_set(code, profile)
+        return {**profile, "source": "api"}

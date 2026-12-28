@@ -52,8 +52,13 @@ Bu sunucu Türkiye'deki yatırım fonlarına (TEFAS) ve KAP bildirimlerine eriş
 4. `compare_with_benchmark(fund_code, benchmark_code, start_date, end_date)` — Beta, Alpha, R², tracking error, capture
 5. `analyze_portfolio(holdings, start_date, end_date, benchmark_code=...)` — ağırlık/TL tutarıyla portföy risk & çeşitlendirme analizi
 
-### Portföy dağılımı (canlı sayısal veri)
+### Portföy dağılımı ve fon profili (canlı sayısal veri)
 → `get_fund_allocation(fund_code)` — hisse/bono/altın/döviz dağılımı, TEFAS'tan
+→ `get_fund_profile(fund_code)` — ISIN, yönetim ücreti, risk değeri (1–7), valör, kurucu, yönetici, karşılaştırma ölçütü
+
+### Yapısal portföy içeriği ve fon çakışma analizi (X-Ray)
+→ `get_fund_holdings(fund_code, report_index=0)` — KAP Portföy Dağılım Raporu PDF'ini yapısal pozisyon listesine çevirir
+→ `analyze_fund_overlap(fund_codes, weights=None)` — fonlar arası enstrüman çakışma matrisi ve dolaylı maruziyet
 
 ### KAP'tan resmi PDF belge (tek adım + sayfa/arama)
 → `get_fund_document(fund_code, document_type, report_index=0)` — belgeyi bulur, tablo sütunlarını ` | ` ile koruyarak çıkarır, `outline` (içindekiler) ve ilk sayfaları döndürür.
@@ -263,7 +268,7 @@ def create_mcp_server(
     _register_resources(target, eng.cfg)
     _register_prompts(target)
     logger.info(
-        "Araçlar yüklendi. TEFAS: 6 | KAP: 9 | Analitik: 9 | Admin: 5 | Toplam: 29 | Resources: 4"
+        "Araçlar yüklendi. TEFAS: 7 | KAP: 13 | Analitik: 9 | Admin: 5 | Toplam: 34 | Resources: 4"
     )
     return target
 
@@ -304,6 +309,31 @@ def _build_parser() -> argparse.ArgumentParser:
         "--background", action="store_true", help="Daemon arka planında çalıştırıp hemen dön"
     )
     p_sync.add_argument("--url", default=None, help="Daemon temel URL")
+
+    p_export = sub.add_parser(
+        "export", help="Piyasa veri ambarını taşınabilir Parquet ZIP paketi olarak dışa aktar"
+    )
+    p_export.add_argument("--output", required=True, help="Hedef ZIP dosya yolu")
+    p_export.add_argument(
+        "--tables", default=None, help="Virgülle ayrılmış tablo adları (opsiyonel)"
+    )
+    p_export.add_argument(
+        "--include-watchlist", action="store_true", help="Watchlist tablosunu da dahil et"
+    )
+
+    p_import = sub.add_parser(
+        "import", help="Taşınabilir Parquet ZIP paketini yerel DuckDB ambarına içe aktar"
+    )
+    p_import.add_argument("input_zip", help="Kaynak ZIP dosya yolu")
+    p_import.add_argument(
+        "--mode",
+        choices=("merge", "replace"),
+        default="merge",
+        help="Birleştir (merge) veya tabloyu sıfırlayıp yaz (replace)",
+    )
+    p_import.add_argument(
+        "--tables", default=None, help="Virgülle ayrılmış tablo adları (opsiyonel)"
+    )
 
     return parser
 
@@ -363,6 +393,44 @@ def main(argv: list[str] | None = None) -> None:
             finally:
                 engine.close()
         print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if args.command in ("export", "import"):
+        from fon_mcp._portable import export_warehouse, import_warehouse
+
+        table_list = (
+            [t.strip() for t in args.tables.split(",") if t.strip()] if args.tables else None
+        )
+        engine = get_engine()
+        try:
+            engine.open()
+        except Exception as exc:
+            print(
+                json.dumps(
+                    {
+                        "error": f"Veritabanı şu an kilitli (önce daemon'u durdurun): {exc}",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            sys.exit(1)
+        try:
+            if args.command == "export":
+                res = export_warehouse(
+                    args.output,
+                    tables=table_list,
+                    include_watchlist=bool(args.include_watchlist),
+                )
+            else:
+                res = import_warehouse(
+                    args.input_zip,
+                    mode=args.mode,
+                    tables=table_list,
+                )
+        finally:
+            engine.close()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return
 
     if args.command == "sync":

@@ -217,6 +217,67 @@ def _create_schema(con: duckdb.DuckDBPyConnection) -> None:
         )
     """)
 
+    # v3 fund metadata & structured KAP portfolio holdings
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS fund_metadata (
+            fund_code               VARCHAR NOT NULL PRIMARY KEY,
+            isin                    VARCHAR,
+            title                   VARCHAR,
+            category                VARCHAR,
+            is_equity_intensive     BOOLEAN,
+            risk_value              INTEGER,
+            buy_valor               INTEGER,
+            sell_valor              INTEGER,
+            tefas_status            VARCHAR,
+            kap_link                VARCHAR,
+            founder                 VARCHAR,
+            manager                 VARCHAR,
+            management_fee_annual   DOUBLE,
+            management_fee_daily    DOUBLE,
+            benchmark               VARCHAR,
+            portfolio_managers_json VARCHAR,
+            raw_json                VARCHAR,
+            cached_at               TIMESTAMPTZ NOT NULL
+        )
+    """)
+
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS fund_holdings_report (
+            report_id         VARCHAR NOT NULL PRIMARY KEY,
+            fund_code         VARCHAR NOT NULL,
+            report_date       VARCHAR,
+            disclosure_index  INTEGER,
+            source_url        VARCHAR NOT NULL,
+            filename          VARCHAR,
+            parse_method      VARCHAR NOT NULL,
+            sum_weight_pct    DOUBLE,
+            item_count        INTEGER NOT NULL DEFAULT 0,
+            confidence        VARCHAR NOT NULL,
+            fill_rate_pct     DOUBLE,
+            parser_version    INTEGER DEFAULT 1,
+            parsed_at         TIMESTAMPTZ NOT NULL
+        )
+    """)
+    con.execute(
+        "ALTER TABLE fund_holdings_report ADD COLUMN IF NOT EXISTS parser_version INTEGER DEFAULT 1"
+    )
+
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS fund_holding_item (
+            report_id       VARCHAR NOT NULL,
+            fund_code       VARCHAR NOT NULL,
+            canonical_id    VARCHAR NOT NULL,
+            isin            VARCHAR,
+            ticker          VARCHAR,
+            raw_name        VARCHAR,
+            asset_class     VARCHAR NOT NULL,
+            currency        VARCHAR,
+            market_value_tl DOUBLE,
+            weight_pct      DOUBLE NOT NULL,
+            PRIMARY KEY (report_id, canonical_id, asset_class)
+        )
+    """)
+
 
 # ---------------------------------------------------------------------------
 # TTL-aware generic helpers
@@ -1018,6 +1079,40 @@ def lookup_fund_oid(fund_code: str) -> str | None:
     return None
 
 
+def lookup_fund_permalink(fund_code: str) -> str | None:
+    """Return a fund's KAP permalink slug from ``fund_list_cache`` or ``fund_metadata``."""
+    code_upper = fund_code.strip().upper()
+    with _lock:
+        con = get()
+        rows = con.execute(
+            "SELECT data_json FROM fund_list_cache WHERE cache_key LIKE 'kap_funds:%'"
+        ).fetchall()
+    for (data_json,) in rows:
+        try:
+            funds = json.loads(data_json)
+            for f in funds:
+                if f.get("code", "").upper() == code_upper:
+                    slug = (f.get("permalink") or "").strip().strip("/")
+                    if slug:
+                        return slug
+        except Exception:
+            continue
+    # Fallback to kap_link stored in fund_metadata
+    with _lock:
+        con = get()
+        meta_row = con.execute(
+            "SELECT kap_link FROM fund_metadata WHERE fund_code = ?", [code_upper]
+        ).fetchone()
+    if meta_row and meta_row[0]:
+        kap_link = str(meta_row[0]).strip()
+        for marker in ("/genel/", "/ozet/"):
+            if marker in kap_link:
+                slug = kap_link.split(marker, 1)[1].strip("/")
+                if slug:
+                    return slug
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Sync state & watchlist helpers (v2 warehouse)
 # ---------------------------------------------------------------------------
@@ -1183,6 +1278,305 @@ def watchlist_remove(fund_code: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Fund metadata & structured holdings helpers (v3)
+# ---------------------------------------------------------------------------
+
+
+def fund_metadata_get(fund_code: str, ttl_seconds: int) -> dict | None:
+    """Return cached fund metadata dict if fresh, else ``None``."""
+    code = fund_code.strip().upper()
+    with _lock:
+        con = get()
+        row = con.execute(
+            """
+            SELECT fund_code, isin, title, category, is_equity_intensive, risk_value,
+                   buy_valor, sell_valor, tefas_status, kap_link, founder, manager,
+                   management_fee_annual, management_fee_daily, benchmark,
+                   portfolio_managers_json, raw_json, cached_at
+            FROM fund_metadata
+            WHERE fund_code = ?
+            """,
+            [code],
+        ).fetchone()
+    if not row:
+        return None
+    cached_at = row[17]
+    if (_now() - cached_at).total_seconds() > ttl_seconds:
+        return None
+    managers = json.loads(row[15]) if row[15] else []
+    extra: dict[str, Any] = {}
+    if row[16]:
+        try:
+            raw_obj = json.loads(row[16])
+            if isinstance(raw_obj, dict):
+                extra = raw_obj
+        except (TypeError, ValueError):
+            extra = {}
+
+    result: dict[str, Any] = {
+        **extra,
+        "fund_code": row[0],
+        "isin": row[1],
+        "title": row[2],
+        "category": row[3],
+        "is_equity_intensive": row[4],
+        "risk_value": row[5],
+        "buy_valor": row[6],
+        "sell_valor": row[7],
+        "tefas_status": row[8],
+        "kap_link": row[9],
+        "founder": row[10],
+        "manager": row[11],
+        "management_fee_annual": row[12],
+        "management_fee_daily": row[13],
+        "benchmark": row[14],
+        "portfolio_managers": managers,
+    }
+    return result
+
+
+def fund_metadata_set(fund_code: str, data: dict) -> None:
+    """Upsert fund metadata record into ``fund_metadata``."""
+    code = fund_code.strip().upper()
+    managers_json = json.dumps(data.get("portfolio_managers") or [], ensure_ascii=False)
+    raw_json = json.dumps(data, ensure_ascii=False, default=str)
+    with _lock:
+        con = get()
+        con.execute(
+            """
+            INSERT INTO fund_metadata (
+                fund_code, isin, title, category, is_equity_intensive, risk_value,
+                buy_valor, sell_valor, tefas_status, kap_link, founder, manager,
+                management_fee_annual, management_fee_daily, benchmark,
+                portfolio_managers_json, raw_json, cached_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (fund_code) DO UPDATE SET
+                isin                    = COALESCE(excluded.isin, fund_metadata.isin),
+                title                   = COALESCE(excluded.title, fund_metadata.title),
+                category                = COALESCE(excluded.category, fund_metadata.category),
+                is_equity_intensive     = COALESCE(excluded.is_equity_intensive, fund_metadata.is_equity_intensive),
+                risk_value              = COALESCE(excluded.risk_value, fund_metadata.risk_value),
+                buy_valor               = COALESCE(excluded.buy_valor, fund_metadata.buy_valor),
+                sell_valor              = COALESCE(excluded.sell_valor, fund_metadata.sell_valor),
+                tefas_status            = COALESCE(excluded.tefas_status, fund_metadata.tefas_status),
+                kap_link                = COALESCE(excluded.kap_link, fund_metadata.kap_link),
+                founder                 = COALESCE(excluded.founder, fund_metadata.founder),
+                manager                 = COALESCE(excluded.manager, fund_metadata.manager),
+                management_fee_annual   = COALESCE(excluded.management_fee_annual, fund_metadata.management_fee_annual),
+                management_fee_daily    = COALESCE(excluded.management_fee_daily, fund_metadata.management_fee_daily),
+                benchmark               = COALESCE(excluded.benchmark, fund_metadata.benchmark),
+                portfolio_managers_json = excluded.portfolio_managers_json,
+                raw_json                = excluded.raw_json,
+                cached_at               = excluded.cached_at
+            """,
+            [
+                code,
+                data.get("isin"),
+                data.get("title"),
+                data.get("category"),
+                data.get("is_equity_intensive"),
+                data.get("risk_value"),
+                data.get("buy_valor"),
+                data.get("sell_valor"),
+                data.get("tefas_status"),
+                data.get("kap_link"),
+                data.get("founder"),
+                data.get("manager"),
+                data.get("management_fee_annual"),
+                data.get("management_fee_daily"),
+                data.get("benchmark"),
+                managers_json,
+                raw_json,
+                _now(),
+            ],
+        )
+
+
+def _format_holdings_report(row: tuple, items: list[tuple]) -> dict:
+    holdings = [
+        {
+            "canonical_id": it[0],
+            "isin": it[1],
+            "ticker": it[2],
+            "raw_name": it[3],
+            "asset_class": it[4],
+            "currency": it[5],
+            "market_value_tl": it[6],
+            "weight_pct": it[7],
+        }
+        for it in items
+    ]
+    summary: dict[str, float] = {}
+    for h in holdings:
+        ac = h["asset_class"]
+        summary[ac] = round(summary.get(ac, 0.0) + (h["weight_pct"] or 0.0), 2)
+
+    return {
+        "report_id": row[0],
+        "fund_code": row[1],
+        "report_date": row[2],
+        "disclosure_index": row[3],
+        "source_url": row[4],
+        "filename": row[5],
+        "parse_method": row[6],
+        "sum_weight_pct": row[7],
+        "item_count": row[8],
+        "confidence": row[9],
+        "fill_rate_pct": row[10],
+        "parser_version": row[11] if row[11] is not None else 1,
+        "parsed_at": row[12],
+        "asset_class_summary": dict(sorted(summary.items(), key=lambda kv: kv[1], reverse=True)),
+        "holdings": holdings,
+    }
+
+
+def holdings_report_get_by_url(source_url: str) -> dict | None:
+    """Return stored holdings report and items for *source_url*, or ``None``."""
+    with _lock:
+        con = get()
+        row = con.execute(
+            """
+            SELECT report_id, fund_code, report_date, disclosure_index, source_url,
+                   filename, parse_method, sum_weight_pct, item_count, confidence,
+                   fill_rate_pct, parser_version, parsed_at::VARCHAR
+            FROM fund_holdings_report
+            WHERE source_url = ?
+            ORDER BY parsed_at DESC
+            LIMIT 1
+            """,
+            [source_url],
+        ).fetchone()
+        if not row:
+            return None
+        items = con.execute(
+            """
+            SELECT canonical_id, isin, ticker, raw_name, asset_class, currency,
+                   market_value_tl, weight_pct
+            FROM fund_holding_item
+            WHERE report_id = ?
+            ORDER BY weight_pct DESC
+            """,
+            [row[0]],
+        ).fetchall()
+    return _format_holdings_report(row, items)
+
+
+def holdings_report_latest(fund_code: str) -> dict | None:
+    """Return newest stored holdings report for *fund_code*, or ``None``."""
+    code = fund_code.strip().upper()
+    with _lock:
+        con = get()
+        row = con.execute(
+            """
+            SELECT report_id, fund_code, report_date, disclosure_index, source_url,
+                   filename, parse_method, sum_weight_pct, item_count, confidence,
+                   fill_rate_pct, parser_version, parsed_at::VARCHAR
+            FROM fund_holdings_report
+            WHERE fund_code = ?
+            ORDER BY COALESCE(report_date, '') DESC, parsed_at DESC
+            LIMIT 1
+            """,
+            [code],
+        ).fetchone()
+        if not row:
+            return None
+        items = con.execute(
+            """
+            SELECT canonical_id, isin, ticker, raw_name, asset_class, currency,
+                   market_value_tl, weight_pct
+            FROM fund_holding_item
+            WHERE report_id = ?
+            ORDER BY weight_pct DESC
+            """,
+            [row[0]],
+        ).fetchall()
+    return _format_holdings_report(row, items)
+
+
+def holdings_report_save(report: dict, items: list[dict]) -> None:
+    """Upsert a parsed holdings report header and replace its holding items."""
+    report_id = str(report["report_id"])
+    fund_code = str(report["fund_code"]).strip().upper()
+    now = _now()
+    item_rows = [
+        (
+            report_id,
+            fund_code,
+            str(it["canonical_id"]),
+            it.get("isin"),
+            it.get("ticker"),
+            it.get("raw_name"),
+            str(it.get("asset_class") or "other"),
+            it.get("currency"),
+            it.get("market_value_tl"),
+            float(it["weight_pct"]),
+        )
+        for it in items
+    ]
+    with _lock:
+        con = get()
+        con.execute("DELETE FROM fund_holding_item WHERE report_id = ?", [report_id])
+        con.execute(
+            """
+            INSERT INTO fund_holdings_report (
+                report_id, fund_code, report_date, disclosure_index, source_url,
+                filename, parse_method, sum_weight_pct, item_count, confidence,
+                fill_rate_pct, parser_version, parsed_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (report_id) DO UPDATE SET
+                report_date      = excluded.report_date,
+                disclosure_index = excluded.disclosure_index,
+                source_url       = excluded.source_url,
+                filename         = excluded.filename,
+                parse_method     = excluded.parse_method,
+                sum_weight_pct   = excluded.sum_weight_pct,
+                item_count       = excluded.item_count,
+                confidence       = excluded.confidence,
+                fill_rate_pct    = excluded.fill_rate_pct,
+                parser_version   = excluded.parser_version,
+                parsed_at        = excluded.parsed_at
+            """,
+            [
+                report_id,
+                fund_code,
+                report.get("report_date"),
+                report.get("disclosure_index"),
+                str(report["source_url"]),
+                report.get("filename"),
+                str(report.get("parse_method") or "deterministic_spk"),
+                report.get("sum_weight_pct"),
+                len(item_rows),
+                str(report.get("confidence") or "low"),
+                report.get("fill_rate_pct"),
+                int(report.get("parser_version") or 1),
+                now,
+            ],
+        )
+        _execute_batched_upsert(
+            con,
+            """
+            INSERT INTO fund_holding_item (
+                report_id, fund_code, canonical_id, isin, ticker, raw_name,
+                asset_class, currency, market_value_tl, weight_pct
+            )
+            """,
+            """
+            ON CONFLICT (report_id, canonical_id, asset_class) DO UPDATE SET
+                isin            = excluded.isin,
+                ticker          = excluded.ticker,
+                raw_name        = excluded.raw_name,
+                currency        = excluded.currency,
+                market_value_tl = excluded.market_value_tl,
+                weight_pct      = excluded.weight_pct
+            """,
+            item_rows,
+            num_cols=10,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Cache invalidation
 # ---------------------------------------------------------------------------
 
@@ -1202,6 +1596,9 @@ def purge_fund(fund_code: str) -> None:
         )
         con.execute("DELETE FROM disclosure_fts WHERE fund_code = ?", [code])
         con.execute("DELETE FROM fund_catalog WHERE fund_code = ?", [code])
+        con.execute("DELETE FROM fund_metadata WHERE fund_code = ?", [code])
+        con.execute("DELETE FROM fund_holding_item WHERE fund_code = ?", [code])
+        con.execute("DELETE FROM fund_holdings_report WHERE fund_code = ?", [code])
     logger.info("Purged all cache for fund %s", code)
 
 
@@ -1221,6 +1618,9 @@ def cache_status() -> dict:
         "disclosure_fts",
         "sync_state",
         "watchlist",
+        "fund_metadata",
+        "fund_holdings_report",
+        "fund_holding_item",
     ]
     result: dict[str, Any] = {}
     with _lock:

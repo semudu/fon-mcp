@@ -10,7 +10,7 @@
 
 **fon-mcp**, Türkiye'deki yatırım fonları ([TEFAS](https://www.tefas.gov.tr) — YAT, BEFAS/EMK, BYF) ve resmi bildirimler ([KAP](https://www.kap.org.tr)) için yerel çalışan DuckDB tabanlı (`market.duckdb`) bir **piyasa veri sunucusu ve MCP (Model Context Protocol)** altyapısıdır.
 
-**29 MCP aracı**, **4 MCP resource**, **4 iş akışı prompt'u**, kalıcı **Streamable HTTP daemon** (`fon-mcp serve`), otomatik **`stdio ↔ HTTP` köprüsü** ve özel ajanlara/uygulamalara gömülebilir Python kütüphane API'si (`FonEngine`) sunar.
+**34 MCP aracı**, **4 MCP resource**, **4 iş akışı prompt'u**, kalıcı **Streamable HTTP daemon** (`fon-mcp serve`), otomatik **`stdio ↔ HTTP` köprüsü**, portföyden bağımsız taşınabilir ZSTD Parquet `export`/`import` ve özel ajanlara/uygulamalara gömülebilir Python kütüphane API'si (`FonEngine`) sunar.
 
 ---
 
@@ -129,13 +129,13 @@ app = create_http_app(engine, mcp_server=mcp_server)
 
 ---
 
-## 🛠️ Araçlar (29) ve Kaynaklar (4)
+## 🛠️ Araçlar (34) ve Kaynaklar (4)
 
-### TEFAS (6 araç)
-`get_fund_price_history`, `get_fund_snapshot`, `get_fund_allocation`, `list_fund_types`, `list_founders`, `search_funds`
+### TEFAS (7 araç)
+`get_fund_price_history`, `get_fund_snapshot`, `get_fund_allocation`, `get_fund_profile`, `list_fund_types`, `list_founders`, `search_funds`
 
-### KAP (9 araç)
-`list_kap_funds`, `get_fund_disclosures`, `search_disclosures`, `get_disclosure_detail`, `get_disclosure_attachments`, `download_attachment`, `get_fund_document`, `read_document_pages`, `search_document`
+### KAP (13 araç)
+`list_kap_funds`, `get_fund_disclosures`, `search_disclosures`, `get_disclosure_detail`, `get_disclosure_attachments`, `download_attachment`, `get_fund_document`, `read_document_pages`, `search_document`, `get_fund_holdings`, `analyze_fund_overlap`, `get_fund_expenses`, `get_expected_disclosures`
 
 ### Analitik (9 araç)
 `calculate_metrics`, `get_fund_performance_summary`, `compare_with_benchmark`, `analyze_portfolio`, `compare_funds`, `correlate_funds`, `rank_funds`, `analyze_investor_flow`, `rank_by_investor_flow`
@@ -146,6 +146,12 @@ app = create_http_app(engine, mcp_server=mcp_server)
 **MCP Resources:** `fon://cache/status`, `fon://sync/status`, `fon://kap/subjects`, `fon://tefas/fund-types/{fund_type}`
 
 **Yerel Kontrol Uçları:** `GET /health`, `GET /api/status`, `GET /api/sync/status`, `POST /api/sync/trigger`, `GET|POST /api/watchlist`, `DELETE /api/watchlist/{fund_code}`
+
+**Taşınabilir Veri Ambarı Dışa/İçe Aktarım (ZSTD Parquet ZIP):**
+```bash
+fon-mcp export --output market-backup.zip
+fon-mcp import market-backup.zip --mode merge
+```
 
 ---
 

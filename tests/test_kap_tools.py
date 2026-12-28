@@ -449,4 +449,4 @@ class TestKapHardening:
 
         assert r1 == {"url": url, "content": "Önemli bildirim metni", "source": "api"}
         assert r2 == {"url": url, "content": "Önemli bildirim metni", "source": "cache"}
-        mock_kap.fetch_disclosure_detail.assert_called_once_with(url, as_text=True)
+        mock_kap.fetch_disclosure_detail.assert_called_once_with(url, as_text=True, use_export=True)

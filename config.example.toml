@@ -51,6 +51,12 @@
 # Her toplu backfill isteğindeki gün penceresi (TEFAS limiti ~28-30 gün)
 # sync_bulk_chunk_days = 20
 
+# Arka arkaya bu kadar boş backfill paketi gelirse erken dur (early-stop)
+# sync_backfill_max_empty_chunks = 3
+
+# Fiyat backfill bittikten sonra 1 yıllık toplu dağılım backfill'i çalıştır
+# sync_allocation_backfill_enabled = true
+
 # ─── Versiyon kontrolü ───────────────────────────────────────────────────────
 
 # Startup sırasında GitHub Releases API'den yeni versiyon olup olmadığını kontrol eder.

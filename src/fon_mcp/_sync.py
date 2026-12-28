@@ -164,6 +164,7 @@ class SyncEngine:
         self._last_cycle_finished_at: str | None = None
         self._last_error: str | None = None
         self._cycles_completed: int = 0
+        self._empty_chunk_streaks: dict[tuple[str, str], int] = {}
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -702,18 +703,23 @@ class SyncEngine:
             eff_today - timedelta(days=int(self.engine.cfg.sync_backfill_days))
         )
         chunk_days = max(1, int(self.engine.cfg.sync_bulk_chunk_days))
+        max_empty = max(1, int(self.engine.cfg.sync_backfill_max_empty_chunks))
+        alloc_backfill_enabled = bool(self.engine.cfg.sync_allocation_backfill_enabled)
         fund_types = [ft.strip().upper() for ft in self.engine.cfg.sync_fund_types]
 
         chunks_fetched = 0
         rows_total = 0
+        alloc_rows_total = 0
+        early_stopped: list[str] = []
         rate_limited = False
         yielded_to_high = False
 
+        # --- Stage 3a: Price backfill (priority over allocation backfill) ---
         for ft in fund_types:
             if self._stop_event.is_set() or rate_limited or yielded_to_high:
                 break
             st = db.sync_state_get("prices", ft)
-            if st is None or not st["earliest_date"]:
+            if st is None or not st["earliest_date"] or st.get("last_status") == "complete":
                 continue
 
             cur_earliest = date.fromisoformat(st["earliest_date"])
@@ -729,7 +735,7 @@ class SyncEngine:
 
                 chunk_end = cur_earliest - timedelta(days=1)
                 chunk_start = max(target_earliest, chunk_end - timedelta(days=chunk_days - 1))
-                self._set_phase("backfill", f"{ft}:{chunk_start}..{chunk_end}")
+                self._set_phase("backfill", f"prices:{ft}:{chunk_start}..{chunk_end}")
 
                 try:
                     funds = self.engine.call_tefas(
@@ -757,7 +763,9 @@ class SyncEngine:
 
                 chunks_fetched += 1
                 tuples, _, _ = _extract_price_rows(funds, ft)
+                streak_key = ("prices", ft)
                 if tuples:
+                    self._empty_chunk_streaks[streak_key] = 0
                     db.price_cache_set_bulk(
                         tuples,
                         start_date=chunk_start.isoformat(),
@@ -765,28 +773,169 @@ class SyncEngine:
                         fund_type=ft,
                     )
                     rows_total += len(tuples)
-
-                # Always advance earliest_date so holiday gaps cannot stall backfill
-                db.sync_state_upsert(
-                    "prices",
-                    ft,
-                    earliest_date=chunk_start.isoformat(),
-                    status="ok",
-                    rows_synced=len(tuples),
-                )
+                    db.sync_state_upsert(
+                        "prices",
+                        ft,
+                        earliest_date=chunk_start.isoformat(),
+                        status="ok",
+                        rows_synced=len(tuples),
+                    )
+                else:
+                    streak = self._empty_chunk_streaks.get(streak_key, 0) + 1
+                    self._empty_chunk_streaks[streak_key] = streak
+                    if streak >= max_empty:
+                        logger.info(
+                            "Early-stop price backfill for %s after %d consecutive empty chunks",
+                            ft,
+                            streak,
+                        )
+                        db.sync_state_upsert(
+                            "prices",
+                            ft,
+                            earliest_date=target_earliest.isoformat(),
+                            status="complete",
+                            rows_synced=0,
+                        )
+                        early_stopped.append(f"prices:{ft}")
+                        break
+                    db.sync_state_upsert(
+                        "prices",
+                        ft,
+                        earliest_date=chunk_start.isoformat(),
+                        status="ok",
+                        rows_synced=0,
+                    )
                 cur_earliest = chunk_start
+
+        # --- Stage 3b: Allocation backfill (after price backfill completes per fund type) ---
+        if alloc_backfill_enabled:
+            for ft in fund_types:
+                if self._stop_event.is_set() or rate_limited or yielded_to_high:
+                    break
+                p_st = db.sync_state_get("prices", ft)
+                if p_st is None or not p_st["earliest_date"]:
+                    continue
+                prices_done = (
+                    p_st.get("last_status") == "complete"
+                    or date.fromisoformat(p_st["earliest_date"]) <= target_earliest
+                )
+                if not prices_done:
+                    continue
+
+                a_st = db.sync_state_get("allocations", ft)
+                if (
+                    a_st is None
+                    or not a_st["earliest_date"]
+                    or a_st.get("last_status") == "complete"
+                ):
+                    continue
+
+                cur_earliest = date.fromisoformat(a_st["earliest_date"])
+                while cur_earliest > target_earliest:
+                    if self._stop_event.is_set():
+                        break
+                    if max_chunks is not None and chunks_fetched >= max_chunks:
+                        break
+                    if self.engine.tefas_limiter.has_high_priority_waiters():
+                        yielded_to_high = True
+                        break
+
+                    chunk_end = cur_earliest - timedelta(days=1)
+                    chunk_start = max(target_earliest, chunk_end - timedelta(days=chunk_days - 1))
+                    self._set_phase("backfill", f"allocations:{ft}:{chunk_start}..{chunk_end}")
+
+                    try:
+                        alloc_map = self.engine.call_tefas(
+                            lambda t, _s=chunk_start, _e=chunk_end, _ft=ft: t.fetch_allocations(
+                                "", start_date=_s, end_date=_e, fund_type=_ft
+                            ),
+                            client_cls=self._tefas_cls,
+                            priority=Priority.LOW,
+                            stop_event=self._stop_event,
+                        )
+                    except TefasRateLimitError as exc:
+                        db.sync_state_upsert(
+                            "allocations", ft, status="rate_limited", error=str(exc), rows_synced=0
+                        )
+                        rate_limited = True
+                        break
+                    except Exception as exc:
+                        logger.warning(
+                            "Allocation backfill failed (%s %s..%s): %s",
+                            ft,
+                            chunk_start,
+                            chunk_end,
+                            exc,
+                        )
+                        db.sync_state_upsert(
+                            "allocations", ft, status="error", error=str(exc), rows_synced=0
+                        )
+                        break
+
+                    chunks_fetched += 1
+                    entries, _, _ = _extract_allocation_entries(alloc_map)
+                    streak_key = ("allocations", ft)
+                    if entries:
+                        self._empty_chunk_streaks[streak_key] = 0
+                        written = db.allocation_cache_set_bulk(entries)
+                        alloc_rows_total += written
+                        db.sync_state_upsert(
+                            "allocations",
+                            ft,
+                            earliest_date=chunk_start.isoformat(),
+                            status="ok",
+                            rows_synced=written,
+                        )
+                    else:
+                        streak = self._empty_chunk_streaks.get(streak_key, 0) + 1
+                        self._empty_chunk_streaks[streak_key] = streak
+                        if streak >= max_empty:
+                            logger.info(
+                                "Early-stop allocation backfill for %s after %d consecutive empty chunks",
+                                ft,
+                                streak,
+                            )
+                            db.sync_state_upsert(
+                                "allocations",
+                                ft,
+                                earliest_date=target_earliest.isoformat(),
+                                status="complete",
+                                rows_synced=0,
+                            )
+                            early_stopped.append(f"allocations:{ft}")
+                            break
+                        db.sync_state_upsert(
+                            "allocations",
+                            ft,
+                            earliest_date=chunk_start.isoformat(),
+                            status="ok",
+                            rows_synced=0,
+                        )
+                    cur_earliest = chunk_start
 
         has_more = False
         for ft in fund_types:
-            st = db.sync_state_get("prices", ft)
-            if st is not None and st["earliest_date"]:
-                if date.fromisoformat(st["earliest_date"]) > target_earliest:
+            p_st = db.sync_state_get("prices", ft)
+            if p_st is not None and p_st["earliest_date"] and p_st.get("last_status") != "complete":
+                if date.fromisoformat(p_st["earliest_date"]) > target_earliest:
+                    has_more = True
+                    break
+            if alloc_backfill_enabled:
+                a_st = db.sync_state_get("allocations", ft)
+                if (
+                    a_st is not None
+                    and a_st["earliest_date"]
+                    and a_st.get("last_status") != "complete"
+                    and date.fromisoformat(a_st["earliest_date"]) > target_earliest
+                ):
                     has_more = True
                     break
 
         return {
             "chunks_fetched": chunks_fetched,
             "rows_synced": rows_total,
+            "allocation_rows_synced": alloc_rows_total,
+            "early_stopped": early_stopped,
             "target_earliest": target_earliest.isoformat(),
             "has_more": has_more,
             "yielded_to_high": yielded_to_high,
@@ -818,11 +967,26 @@ class SyncEngine:
                 covered = max(0, (min(l_dt, target_latest) - max(e_dt, target_earliest)).days)
                 progress = round(min(100.0, (covered / target_span) * 100.0), 1)
                 is_tail_fresh = l_dt >= target_latest
-                is_backfill_complete = e_dt <= target_earliest
+                is_backfill_complete = (
+                    e_dt <= target_earliest or st.get("last_status") == "complete"
+                )
             else:
                 progress = 0.0
                 is_tail_fresh = False
                 is_backfill_complete = False
+
+            a_st = db.sync_state_get("allocations", ft)
+            a_earliest_str = a_st["earliest_date"] if a_st else None
+            a_latest_str = a_st["latest_date"] if a_st else None
+            if a_earliest_str and a_latest_str:
+                ae_dt = date.fromisoformat(a_earliest_str)
+                al_dt = date.fromisoformat(a_latest_str)
+                a_covered = max(0, (min(al_dt, target_latest) - max(ae_dt, target_earliest)).days)
+                a_progress = round(min(100.0, (a_covered / target_span) * 100.0), 1)
+                a_complete = ae_dt <= target_earliest or a_st.get("last_status") == "complete"
+            else:
+                a_progress = 0.0
+                a_complete = False
 
             coverage[ft] = {
                 "earliest_date": earliest_str,
@@ -834,6 +998,10 @@ class SyncEngine:
                 "is_backfill_complete": is_backfill_complete,
                 "rows_synced": st["rows_synced"] if st else 0,
                 "last_status": st["last_status"] if st else None,
+                "allocations_earliest_date": a_earliest_str,
+                "allocations_latest_date": a_latest_str,
+                "allocations_backfill_progress_pct": a_progress,
+                "is_allocations_backfill_complete": a_complete,
             }
 
         with self._state_lock:

@@ -305,7 +305,7 @@ class TestToolAnnotations:
         analytics.register(mcp)
         admin.register(mcp)
 
-        assert len(mcp.tools) == 29
+        assert len(mcp.tools) == 34
         for name in mcp.tools:
             ann = mcp.annotations.get(name)
             assert ann is not None, f"Tool '{name}' missing ToolAnnotations"

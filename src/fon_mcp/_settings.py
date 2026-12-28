@@ -57,6 +57,8 @@ class Settings(BaseSettings):
     sync_fund_types: list[str] = ["YAT", "EMK", "BYF"]
     sync_backfill_days: int = 365
     sync_bulk_chunk_days: int = 20
+    sync_backfill_max_empty_chunks: int = 3
+    sync_allocation_backfill_enabled: bool = True
 
     # --- github version check ---
     github_repo: str = ""  # örn. "semudu/fon-mcp"; boş bırakılırsa kontrol yapılmaz

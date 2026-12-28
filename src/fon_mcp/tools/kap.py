@@ -10,6 +10,7 @@ import os
 import re
 from datetime import date, timedelta
 from pathlib import Path
+from typing import Any
 
 from kap_client import FundGroup, FundSubject, Kap
 from mcp.server.fastmcp import FastMCP
@@ -17,6 +18,7 @@ from mcp.types import ToolAnnotations
 
 from fon_mcp import _db as db
 from fon_mcp import _documents as docs
+from fon_mcp import _holdings as holdings
 from fon_mcp import warmup as _warmup_mod
 from fon_mcp._engine import get_engine
 from fon_mcp._settings import get as settings
@@ -69,9 +71,12 @@ SUBJECT_ALIASES: dict[str, str] = {
     "izahname": "IZAHNAME",
     "prospectus": "IZAHNAME",
     "izahname_": "IZAHNAME",
-    # --- Yatırımcı Bilgi Formu / KID ---
-    "yatirimci bilgi formu": "FON_SUREKLI_BILGILENDIRME_FORMU",
-    "yatırımcı bilgi formu": "FON_SUREKLI_BILGILENDIRME_FORMU",
+    # --- Yatırımcı Bilgi Formu (YBF) ---
+    "yatirimci bilgi formu": "YATIRIMCI_BILGI_FORMU",
+    "yatırımcı bilgi formu": "YATIRIMCI_BILGI_FORMU",
+    "ybf": "YATIRIMCI_BILGI_FORMU",
+    "yatirimci_bilgi_formu": "YATIRIMCI_BILGI_FORMU",
+    # --- Sürekli Bilgilendirme Formu / KID ---
     "bilgilendirme formu": "FON_SUREKLI_BILGILENDIRME_FORMU",
     "surekli bilgilendirme": "FON_SUREKLI_BILGILENDIRME_FORMU",
     "sürekli bilgilendirme": "FON_SUREKLI_BILGILENDIRME_FORMU",
@@ -292,6 +297,7 @@ def register(mcp: FastMCP) -> None:
                 "title": f.title,
                 "fund_type": f.fund_type,
                 "is_active": f.is_active,
+                "permalink": getattr(f, "permalink", ""),
             }
             for f in funds
         ]
@@ -305,6 +311,7 @@ def register(mcp: FastMCP) -> None:
         end_date: str,
         fund_group: str | None = None,
         subject: str | None = None,
+        important_only: bool = False,
     ) -> dict:
         """Bir fona ait KAP bildirimlerini getirir.
 
@@ -319,6 +326,8 @@ def register(mcp: FastMCP) -> None:
                 tam enum adı (KESINLESEN_PORTFOY_BILGILERI, PERFORMANS_SUNUM_RAPORU,
                 FINANSAL_RAPOR, IZAHNAME, FON_GIDER_BILGILERI, FON_SUREKLI_BILGILENDIRME_FORMU,
                 OZEL_DURUM_ACIKLAMASI, SORUMLULUK_BEYANI, YILLIK_RAPOR vb.) kabul edilir.
+            important_only: True ise gürültülü günlük Borsa Dışı Repo/Ters Repo/Vaad
+                bildirimlerini gizler.
 
         Returns:
             {disclosures: [{index, publish_datetime, company_name, fund_code, subject, summary, has_attachment, url}]}
@@ -329,7 +338,10 @@ def register(mcp: FastMCP) -> None:
             "disclosure_cache", "cache_key", cache_key, cfg.cache_ttl_disclosure
         )
         if cached_json:
-            return {"disclosures": json.loads(cached_json), "source": "cache"}
+            cached_list = json.loads(cached_json)
+            if important_only:
+                cached_list = [d for d in cached_list if not _is_noise_disclosure(d.get("subject"))]
+            return {"disclosures": cached_list, "count": len(cached_list), "source": "cache"}
 
         subject_oids: list[str] | None = None
         if subject:
@@ -443,6 +455,8 @@ def register(mcp: FastMCP) -> None:
                 }
             )
 
+        if important_only:
+            result = [d for d in result if not _is_noise_disclosure(d.get("subject"))]
         return {"disclosures": result, "count": len(result), "source": "api"}
 
     @mcp.tool(annotations=_READ_ONLY)
@@ -489,10 +503,23 @@ def register(mcp: FastMCP) -> None:
         if cached:
             return {"url": url, "content": json.loads(cached), "source": "cache"}
 
-        content = get_engine().call_kap(
-            lambda k: k.fetch_disclosure_detail(url, as_text=True),
-            client_cls=Kap,
+        use_export = bool(
+            url.strip().isdigit() or re.search(r"/Bildirim/\d+\b", url, re.IGNORECASE)
         )
+        content = ""
+        if use_export:
+            try:
+                content = get_engine().call_kap(
+                    lambda k: k.fetch_disclosure_detail(url, as_text=True, use_export=True),
+                    client_cls=Kap,
+                )
+            except ValueError:
+                content = ""
+        if not content:
+            content = get_engine().call_kap(
+                lambda k: k.fetch_disclosure_detail(url, as_text=True),
+                client_cls=Kap,
+            )
         db.cache_set("disclosure_detail_cache", "url", url, content)
         return {"url": url, "content": content, "source": "api"}
 
@@ -838,6 +865,72 @@ def register(mcp: FastMCP) -> None:
                     break  # Belge bulundu, genişletmeye gerek yok
 
         if not with_attachment:
+            # --- Strateji 3: Sabit güncel resmi belge (KAP /fon-bilgileri/ozet/<slug>) ---
+            summary_keys = _SUMMARY_DOC_BUCKETS.get(subject_enum_name)
+            if report_index == 0 and summary_keys:
+                permalink = db.lookup_fund_permalink(code)
+                if permalink:
+                    try:
+                        summary = get_engine().call_kap(
+                            lambda kap, _p=permalink: kap.fetch_fund_summary(_p),
+                            client_cls=Kap,
+                        )
+                        pinned_doc = None
+                        for sk in summary_keys:
+                            pinned_doc = summary.latest_document(sk)
+                            if pinned_doc is not None and pinned_doc.url:
+                                break
+                        if pinned_doc is not None and pinned_doc.url:
+                            doc_data, _src = _ensure_document_cached(
+                                pinned_doc.url, cfg, pinned_doc.filename
+                            )
+                            budget = max_chars if max_chars is not None else docs.DEFAULT_MAX_CHARS
+                            if full_text:
+                                text = doc_data["content"]
+                                sp, ep, truncated = 1, doc_data["page_count"], False
+                            else:
+                                text, sp, ep, truncated = docs.slice_pages_by_budget(
+                                    doc_data["pages"], budget
+                                )
+                            resp: dict = {
+                                "fund_code": code,
+                                "document_type": subject_enum_name,
+                                "report_index": 0,
+                                "available_reports": [
+                                    {
+                                        "index": 0,
+                                        "disclosure_index": pinned_doc.disclosure_index,
+                                        "filename": pinned_doc.filename,
+                                    }
+                                ],
+                                "source_urls": [pinned_doc.url],
+                                "filenames": [doc_data["filename"]],
+                                "attachment_count": 1,
+                                "page_count": doc_data["page_count"],
+                                "pages_returned": f"{sp}-{ep}" if doc_data["page_count"] else "0",
+                                "outline": doc_data["outline"],
+                                "content_source": "external_kap_document",
+                                "source_strategy": "kap_fund_summary",
+                                "markdown_content": text,
+                            }
+                            if truncated:
+                                resp["content_truncated"] = True
+                                resp["total_chars"] = doc_data["total_chars"]
+                                resp["truncation_warning"] = (
+                                    f"Belge {doc_data['page_count']} sayfa ({doc_data['total_chars']:,} kar.); "
+                                    f"ilk {sp}-{ep}. sayfalar döndürüldü. "
+                                    f"Devamı için read_document_pages(url='{pinned_doc.url}', start_page={ep + 1}) "
+                                    f"veya search_document(url='{pinned_doc.url}', query=...) kullanın."
+                                )
+                            return resp
+                    except Exception as exc:
+                        logger.warning(
+                            "Fund summary fallback başarısız (%s/%s): %s",
+                            code,
+                            subject_enum_name,
+                            exc,
+                        )
+
             all_count = len(disclosures)
             return {
                 "error": (
@@ -999,6 +1092,473 @@ def register(mcp: FastMCP) -> None:
                 f"query=...) kullanın."
             )
         return response
+
+    @mcp.tool(annotations=_READ_ONLY)
+    def get_fund_holdings(
+        fund_code: str,
+        report_index: int = 0,
+        fund_group: str | None = None,
+        refresh: bool = False,
+    ) -> dict:
+        """Bir fonun KAP Portföy Dağılım Raporu PDF'ini yapısal pozisyon tablosuna çevirir.
+
+        Her enstrüman ISIN / BIST kodu üzerinden normalize edilir (`canonical_id`) ve
+        `fund_holdings_report` + `fund_holding_item` tablolarında kalıcı saklanır.
+
+        Args:
+            fund_code: Fon kodu (örn. "AFT", "CPT", "BCK").
+            report_index: 0 = en son rapor, 1 = bir önceki rapor.
+            fund_group: Opsiyonel KAP fon grubu (YF, BYF, EYF vb.).
+            refresh: True ise önbellekteki parse sonucunu yeniler.
+        """
+        return _resolve_and_parse_holdings(
+            fund_code,
+            cfg,
+            report_index=report_index,
+            fund_group=fund_group,
+            refresh=refresh,
+        )
+
+    @mcp.tool(annotations=_READ_ONLY)
+    def analyze_fund_overlap(
+        fund_codes: list[str],
+        weights: dict[str, float] | None = None,
+        report_index: int = 0,
+    ) -> dict:
+        """Birden fazla fonun enstrüman bazlı çakışmasını (overlap) ve dolaylı maruziyetini hesaplar.
+
+        Her fonun en son KAP Portföy Dağılım Raporu yapısal verisini kullanır (önbellekte
+        yoksa otomatik çekip parse eder).
+
+        Args:
+            fund_codes: Karşılaştırılacak fon kodları (2–15 adet, örn. ["AFT", "CPT"]).
+            weights: Opsiyonel portföy ağırlıkları (örn. {"AFT": 60, "CPT": 40}).
+                Verilmezse eşit ağırlık kullanılır.
+            report_index: 0 = en son rapor.
+        """
+        codes = list(dict.fromkeys(c.strip().upper() for c in fund_codes if c and c.strip()))
+        if len(codes) < 2:
+            return {"error": "Çakışma analizi için en az 2 fon kodu gereklidir."}
+        if len(codes) > 15:
+            return {"error": "Tek çağrıda en fazla 15 fon analiz edilebilir."}
+
+        holdings_by_fund: dict[str, list[dict]] = {}
+        report_meta: dict[str, dict] = {}
+        errors: dict[str, str] = {}
+
+        for code in codes:
+            parsed = _resolve_and_parse_holdings(code, cfg, report_index=report_index)
+            if "error" in parsed or not parsed.get("holdings"):
+                errors[code] = parsed.get("error", "Yapısal pozisyon bulunamadı.")
+                continue
+            holdings_by_fund[code] = parsed["holdings"]
+            report_meta[code] = {
+                "report_date": parsed.get("report_date"),
+                "sum_weight_pct": parsed.get("sum_weight_pct"),
+                "confidence": parsed.get("confidence"),
+                "item_count": parsed.get("item_count"),
+            }
+
+        if len(holdings_by_fund) < 2:
+            return {
+                "error": "Çakışma analizi için en az 2 fonun portföy raporu parse edilebilmeli.",
+                "errors": errors,
+            }
+
+        result = holdings.compute_fund_overlap(holdings_by_fund, weights=weights)
+        result["report_meta"] = report_meta
+        if errors:
+            result["skipped_funds"] = errors
+        return result
+
+    @mcp.tool(annotations=_READ_ONLY)
+    def get_fund_expenses(
+        fund_code: str,
+        report_index: int = 0,
+        fund_group: str | None = None,
+        refresh: bool = False,
+    ) -> dict:
+        """Bir fonun çeyreklik KAP Fon Toplam Gider Oranı (gerçekleşen TER) ve gider dağılımını getirir.
+
+        PDF indirmeden KAP'ın temiz HTML tablo export uç noktasını kullanır.
+
+        Args:
+            fund_code: Fon kodu (örn. "TLY", "MAC", "AFT").
+            report_index: 0 = en son rapor, 1 = bir önceki dönem.
+            fund_group: Opsiyonel KAP fon grubu (YF, BYF, EYF vb.).
+            refresh: True ise önbelleği atlayıp yeniden çeker.
+        """
+        code = fund_code.strip().upper()
+        subject_oid = FundSubject.FON_TOPLAM_GIDER_ORANI.value
+        resolved_group = fund_group or db.lookup_fund_group(code)
+        if not resolved_group:
+            _warmup_mod._warmup_kap_fund_groups(cfg)
+            resolved_group = db.lookup_fund_group(code)
+
+        fund_oid = db.lookup_fund_oid(code)
+        discs: list = []
+        if fund_oid:
+            try:
+                discs = get_engine().call_kap(
+                    lambda k: k.fetch_fund_disclosures_by_filter(
+                        fund_oid=fund_oid, subject_oid=subject_oid, days=365
+                    ),
+                    client_cls=Kap,
+                )
+            except Exception as exc:
+                logger.warning("Expenses filter failed (%s): %s", code, exc)
+
+        if not discs and resolved_group:
+            end_dt = date.today()
+            start_dt = end_dt - timedelta(days=365)
+            discs = get_engine().call_kap(
+                lambda k: _fetch_disclosures_chunked(
+                    k,
+                    start_date=start_dt.isoformat(),
+                    end_date=end_dt.isoformat(),
+                    fund_code=code,
+                    fund_group=resolved_group,
+                    subject_oids=[subject_oid],
+                ),
+                client_cls=Kap,
+            )
+
+        if not discs:
+            return {
+                "error": f"'{code}' için son 365 günde Fon Toplam Gider Oranı bildirimi bulunamadı.",
+                "fund_code": code,
+            }
+        if report_index < 0 or report_index >= len(discs):
+            return {
+                "error": f"report_index={report_index} geçersiz (0..{len(discs) - 1}).",
+                "fund_code": code,
+            }
+
+        target = discs[report_index]
+        cache_key = f"expenses:{target.index}"
+        if not refresh:
+            cached = db.cache_get(
+                "disclosure_detail_cache", "url", cache_key, cfg.cache_ttl_disclosure_detail
+            )
+            if cached:
+                return {**json.loads(cached), "source": "cache"}
+
+        tables = get_engine().call_kap(
+            lambda k: k.fetch_disclosure_tables(target.index),
+            client_cls=Kap,
+        )
+        parsed = _parse_expense_tables(tables)
+        payload = {
+            "fund_code": code,
+            "disclosure_index": target.index,
+            "publish_date": target.publish_datetime.isoformat(),
+            "disclosure_url": target.url,
+            "report_index": report_index,
+            "available_reports": len(discs),
+            **parsed,
+        }
+        db.cache_set("disclosure_detail_cache", "url", cache_key, payload)
+        return {**payload, "source": "api"}
+
+    @mcp.tool(annotations=_READ_ONLY)
+    def get_expected_disclosures(
+        fund_codes: list[str] | None = None,
+        fund_group: str = "YF",
+    ) -> dict:
+        """Fonların KAP'taki beklenen (planlanan) bildirim takvimini döndürür.
+
+        `fund_codes` verilmezse yerel watchlist'teki fonları kullanır; watchlist de
+        boşsa ilgili `fund_group` için genel takvimi sorgular.
+
+        Args:
+            fund_codes: Opsiyonel fon kodu listesi (örn. ["AFT", "MAC"]).
+            fund_group: KAP fon grubu kodu (varsayılan "YF").
+        """
+        group = fund_group.strip().upper()
+        codes: list[str] = []
+        if fund_codes:
+            codes = list(dict.fromkeys(c.strip().upper() for c in fund_codes if c and c.strip()))
+        else:
+            watched = db.watchlist_list()
+            codes = [w["fund_code"] for w in watched]
+
+        fund_oids: list[str] = []
+        if codes:
+            for code in codes:
+                oid = db.lookup_fund_oid(code)
+                if not oid:
+                    _warmup_mod._warmup_kap_fund_groups(cfg)
+                    oid = db.lookup_fund_oid(code)
+                if oid:
+                    fund_oids.append(oid)
+
+        items = get_engine().call_kap(
+            lambda k: k.fetch_expected_fund_disclosures(
+                fund_group=group,
+                fund_oids=fund_oids or None,
+            ),
+            client_cls=Kap,
+        )
+        rows = [
+            {
+                "fund_code": it.fund_code,
+                "fund_name": it.fund_name,
+                "subject": it.subject,
+                "rule_type": it.rule_type,
+                "year": it.year,
+                "start_date": it.start_date,
+                "end_date": it.end_date,
+            }
+            for it in items
+        ]
+        return {
+            "fund_group": group,
+            "requested_funds": codes,
+            "items": rows,
+            "count": len(rows),
+        }
+
+
+_NOISE_SUBJECT_RE = re.compile(r"borsa\s+d[ıi][şs][ıi]\s+(?:repo|ters\s+repo|vaad)", re.IGNORECASE)
+_SUMMARY_DOC_BUCKETS: dict[str, tuple[str, ...]] = {
+    "IZAHNAME": ("IZAHNAME",),
+    "YATIRIMCI_BILGI_FORMU": ("BILGI_FORMU",),
+    "FON_SUREKLI_BILGILENDIRME_FORMU": ("BILGI_FORMU",),
+    "IC_TUZUK": ("ICTUZUK", "SEMSIYE_ICTUZUK"),
+    "YF_IC_TUZUK": ("ICTUZUK", "SEMSIYE_ICTUZUK"),
+    "BYF_IC_TUZUK": ("ICTUZUK", "SEMSIYE_ICTUZUK"),
+    "TANITIM_FORMU": ("TANITIM_FORMU",),
+    "IHRAC_BELGESI": ("IHRAC_BELGESI",),
+}
+
+
+def _is_noise_disclosure(subject: str | None) -> bool:
+    return bool(subject and _NOISE_SUBJECT_RE.search(subject))
+
+
+def _parse_kap_number(raw: Any) -> float | None:
+    if raw is None:
+        return None
+    s = str(raw).strip().replace("%", "").strip()
+    if not s or s == "-":
+        return None
+    if "." in s and "," in s:
+        s = (
+            s.replace(".", "").replace(",", ".")
+            if s.rfind(",") > s.rfind(".")
+            else s.replace(",", "")
+        )
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _parse_expense_tables(tables: list[list[list[str]]]) -> dict[str, Any]:
+    """Extract realized TER, TGO ceiling, refunds, and expense distribution from KAP tables."""
+    out: dict[str, Any] = {
+        "max_expense_ratio_annual_pct": None,
+        "max_expense_ratio_period_pct": None,
+        "realized_expense_ratio_pct": None,
+        "realized_net_expense_ratio_pct": None,
+        "refund_amount_tl": None,
+        "manager_share_tl": None,
+        "manager_share_pct": None,
+        "distribution_pct": {
+            "management_fee": None,
+            "brokerage_commissions": None,
+            "depository_fee": None,
+            "other_expenses": None,
+        },
+    }
+    for tbl in tables:
+        for row in tbl:
+            cleaned = [c.strip() for c in row if c and c.strip()]
+            if len(cleaned) < 2:
+                continue
+            label = cleaned[0].replace("İ", "i").replace("I", "ı").lower()
+            val = _parse_kap_number(cleaned[1])
+            if val is None:
+                continue
+            if "yıllık azami fon toplam gider oranı" in label:
+                out["max_expense_ratio_annual_pct"] = val
+            elif "ilgili döneme denk gelen azami" in label:
+                out["max_expense_ratio_period_pct"] = val
+            elif "gerçekleşen net fon toplam gider oranı" in label:
+                out["realized_net_expense_ratio_pct"] = val
+            elif "gerçekleşen fon toplam gider oranı" in label:
+                out["realized_expense_ratio_pct"] = val
+            elif "varsa iade tutarı" in label:
+                out["refund_amount_tl"] = val
+            elif "portföy yöneticisinin fon toplam giderlerinden aldığı payın tutarı" in label:
+                out["manager_share_tl"] = val
+            elif "portföy yöneticisinin fon toplam giderlerinden aldığı payın oranı" in label:
+                out["manager_share_pct"] = val
+            elif label.startswith("a) yönetim ücreti"):
+                out["distribution_pct"]["management_fee"] = val
+            elif label.startswith("b) aracılık komisyon"):
+                out["distribution_pct"]["brokerage_commissions"] = val
+            elif label.startswith("c) saklama ücreti"):
+                out["distribution_pct"]["depository_fee"] = val
+            elif label.startswith("d) diğer giderler"):
+                out["distribution_pct"]["other_expenses"] = val
+    return out
+
+
+_ANNEX_FILENAME_RE = re.compile(r"(?:\d[A-Za-z]\.pdf$|(?:alis|satis|islem|ek)\b)", re.IGNORECASE)
+
+
+def _rank_pdf_attachments(pdf_atts: list) -> list:
+    """Rank disclosure PDF attachments so main portfolio report candidates come first."""
+    return sorted(
+        pdf_atts,
+        key=lambda a: (
+            1 if _ANNEX_FILENAME_RE.search(a.filename) else 0,
+            len(a.filename),
+        ),
+    )
+
+
+def _resolve_and_parse_holdings(
+    fund_code: str,
+    cfg,
+    *,
+    report_index: int = 0,
+    fund_group: str | None = None,
+    refresh: bool = False,
+) -> dict:
+    """Locate latest KAP Portföy Dağılım Raporu PDF, parse deterministically, and cache in DuckDB."""
+    code = fund_code.strip().upper()
+    subject_oid = FundSubject.PORTFOY_DAGILIM_RAPORU.value
+
+    resolved_group = fund_group or db.lookup_fund_group(code)
+    if not resolved_group:
+        _warmup_mod._warmup_kap_fund_groups(cfg)
+        resolved_group = db.lookup_fund_group(code)
+
+    end_dt = date.today()
+    with_attachment: list = []
+    fund_oid = db.lookup_fund_oid(code)
+
+    if fund_oid:
+        try:
+            discs = get_engine().call_kap(
+                lambda k: k.fetch_fund_disclosures_by_filter(
+                    fund_oid=fund_oid, subject_oid=subject_oid, days=365
+                ),
+                client_cls=Kap,
+            )
+            with_attachment = [d for d in discs if d.has_attachment]
+        except Exception as exc:
+            logger.warning("Holdings filter endpoint failed (%s): %s", code, exc)
+
+    if not with_attachment:
+        for days in (60, 180, 365):
+            start_dt = end_dt - timedelta(days=days)
+            if resolved_group:
+                discs = get_engine().call_kap(
+                    lambda k, _s=start_dt: _fetch_disclosures_chunked(
+                        k,
+                        start_date=_s.isoformat(),
+                        end_date=end_dt.isoformat(),
+                        fund_code=code,
+                        fund_group=resolved_group,
+                        subject_oids=[subject_oid],
+                    ),
+                    client_cls=Kap,
+                )
+            else:
+                discs = []
+            with_attachment = [d for d in discs if d.has_attachment]
+            if with_attachment:
+                break
+
+    if not with_attachment:
+        return {
+            "error": f"'{code}' için son 365 günde ekli Portföy Dağılım Raporu bulunamadı.",
+            "fund_code": code,
+        }
+
+    if report_index < 0 or report_index >= len(with_attachment):
+        return {
+            "error": (
+                f"report_index={report_index} geçersiz (geçerli aralık: 0..{len(with_attachment) - 1})."
+            ),
+            "fund_code": code,
+        }
+
+    target_disc = with_attachment[report_index]
+    attachments = get_engine().call_kap(
+        lambda k: k.fetch_attachments(target_disc.index),
+        client_cls=Kap,
+    )
+    pdf_atts = [a for a in attachments if re.search(r"\.pdf$", a.filename, re.IGNORECASE)]
+    candidates = (
+        _rank_pdf_attachments(pdf_atts) if pdf_atts else (attachments[:1] if attachments else [])
+    )
+    if not candidates:
+        return {
+            "error": f"Bildirimde ({target_disc.index}) indirilebilir PDF eki bulunamadı.",
+            "fund_code": code,
+        }
+
+    chosen = None
+    doc = None
+    parsed = None
+    for idx, cand in enumerate(candidates):
+        if not refresh:
+            cached_report = db.holdings_report_get_by_url(cand.url)
+            if cached_report is not None:
+                stale_low = (
+                    cached_report.get("confidence") != "high"
+                    and (cached_report.get("parser_version") or 1) < holdings.PARSER_VERSION
+                )
+                if not stale_low:
+                    return {**cached_report, "source": "cache"}
+
+        cand_doc, _src = _ensure_document_cached(cand.url, cfg, cand.filename)
+        cand_parsed = holdings.parse_holdings_from_pages(cand_doc["pages"], fund_code=code)
+        chosen, doc, parsed = cand, cand_doc, cand_parsed
+        if cand_parsed["item_count"] > 0 or idx == len(candidates) - 1:
+            break
+
+    assert chosen is not None and doc is not None and parsed is not None
+    report_id = hashlib.sha256(chosen.url.encode("utf-8")).hexdigest()[:16]
+    report_record = {
+        "report_id": report_id,
+        "fund_code": code,
+        "report_date": parsed["report_date"] or target_disc.publish_datetime.strftime("%Y-%m"),
+        "disclosure_index": target_disc.index,
+        "source_url": chosen.url,
+        "filename": doc["filename"],
+        "parse_method": parsed["parse_method"],
+        "sum_weight_pct": parsed["sum_weight_pct"],
+        "confidence": parsed["confidence"],
+        "fill_rate_pct": parsed["fill_rate_pct"],
+        "parser_version": parsed.get("parser_version", holdings.PARSER_VERSION),
+    }
+    db.holdings_report_save(report_record, parsed["holdings"])
+    result = {
+        **report_record,
+        "item_count": parsed["item_count"],
+        "asset_class_summary": parsed["asset_class_summary"],
+        "holdings": parsed["holdings"],
+        "disclosure_url": target_disc.url,
+        "source": "api",
+    }
+    if parsed.get("warnings"):
+        result["warnings"] = parsed["warnings"]
+    if parsed["confidence"] != "high" and parsed["parse_method"] != "scanned_pdf_no_text":
+        result["raw_section_text"] = holdings.extract_section_iii_text(
+            doc["pages"], max_chars=12_000
+        )
+        result["fallback_hint"] = (
+            "Deterministik tablo ayrıştırma güveni düşük/orta; Bölüm III ham metni eklendi. "
+            "Pozisyonları doğrudan bu ham tablodan okuyabilirsiniz."
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------

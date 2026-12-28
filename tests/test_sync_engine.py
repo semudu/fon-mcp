@@ -442,3 +442,85 @@ def test_sync_engine_start_and_stop_lifecycle(tmp_path) -> None:
     assert sync.is_running() is False
     assert engine.tefas_limiter.status()["total_requests"] >= 1
     assert Priority.LOW == 1
+
+
+def test_backfill_early_stop_on_consecutive_empty_chunks(tmp_path) -> None:
+    cfg = _make_cfg(
+        tmp_path,
+        sync_backfill_days=100,
+        sync_bulk_chunk_days=10,
+        sync_backfill_max_empty_chunks=2,
+        sync_allocation_backfill_enabled=False,
+    )
+    engine = FonEngine(cfg)
+    today = date(2026, 3, 20)
+    db.sync_state_upsert(
+        "prices",
+        "YAT",
+        earliest_date="2026-03-11",
+        latest_date="2026-03-20",
+        status="ok",
+        rows_synced=10,
+    )
+
+    calls = 0
+
+    def empty_fetch(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return {}
+
+    sync = SyncEngine(engine, tefas_cls=_fake_tefas_cls(empty_fetch))
+    res = sync.run_once(mode="backfill", today=today)
+
+    assert calls == 2
+    assert res["backfill"]["early_stopped"] == ["prices:YAT"]
+    assert res["backfill_has_more"] is False
+    st = db.sync_state_get("prices", "YAT")
+    assert st["last_status"] == "complete"
+    assert sync.status(today=today)["coverage"]["YAT"]["is_backfill_complete"] is True
+
+
+def test_allocation_backfill_runs_after_price_backfill_completes(tmp_path) -> None:
+    cfg = _make_cfg(
+        tmp_path,
+        sync_backfill_days=20,
+        sync_bulk_chunk_days=10,
+        sync_allocation_backfill_enabled=True,
+    )
+    engine = FonEngine(cfg)
+    today = date(2026, 3, 20)
+    # Price backfill already complete
+    db.sync_state_upsert(
+        "prices",
+        "YAT",
+        earliest_date="2026-02-28",
+        latest_date="2026-03-20",
+        status="complete",
+        rows_synced=20,
+    )
+    # Allocation tail exists, older history missing
+    db.sync_state_upsert(
+        "allocations",
+        "YAT",
+        earliest_date="2026-03-11",
+        latest_date="2026-03-20",
+        status="ok",
+        rows_synced=5,
+    )
+
+    alloc_calls: list[tuple[date, date]] = []
+
+    def fake_alloc(*args, start_date, end_date, **kwargs):
+        alloc_calls.append((start_date, end_date))
+        return {"AAK": [_make_fake_alloc(start_date, 70.0)]}
+
+    sync = SyncEngine(engine, tefas_cls=_fake_tefas_cls(lambda *a, **kw: {}, fake_alloc))
+    res = sync.run_once(mode="backfill", today=today)
+
+    assert res["backfill"]["allocation_rows_synced"] >= 2
+    assert res["backfill_has_more"] is False
+    assert len(alloc_calls) == 2
+    cov = sync.status(today=today)["coverage"]["YAT"]
+    assert cov["is_allocations_backfill_complete"] is True
+    assert cov["allocations_backfill_progress_pct"] == 100.0

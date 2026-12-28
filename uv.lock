@@ -354,7 +354,7 @@ name = "exceptiongroup"
 version = "1.3.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.11'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/50/79/66800aadf48771f6b62f7eb014e352e5d06856655206165d775e675a02c9/exceptiongroup-1.3.1.tar.gz", hash = "sha256:8b412432c6055b0b7d14c310000ae93352ed6754f70fa8f7c34141f91c4e3219", size = 30371, upload-time = "2025-11-21T23:01:54.787Z" }
 wheels = [
@@ -371,7 +371,7 @@ wheels = [
 
 [[package]]
 name = "fon-mcp"
-version = "0.2.2"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "duckdb" },
@@ -401,7 +401,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "duckdb", specifier = ">=1.1" },
-    { name = "kap-client", specifier = ">=1.3.0" },
+    { name = "kap-client", specifier = ">=1.4.0" },
     { name = "markitdown", extras = ["docx", "pdf"], specifier = ">=0.1" },
     { name = "mcp", extras = ["cli"], specifier = ">=1.0,<1.27" },
     { name = "pydantic", specifier = ">=2.0" },
@@ -526,15 +526,15 @@ wheels = [
 
 [[package]]
 name = "kap-client"
-version = "1.3.0"
+version = "1.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c1/ca/03737aa0eec69dffc7f51ee0cab68ef1b79576801886bc210c61181c7d04/kap_client-1.3.0.tar.gz", hash = "sha256:881d87a20bf444dc7bfb5ab35d4846950dbbc06c7b3eca26d4da71dcb769b445", size = 77326, upload-time = "2026-12-28T09:05:03.99Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/e5/35/1cf7775149e7915f25cb8b39377b25b74c2168c91f806f5ee0ee2b702bad/kap_client-1.4.0.tar.gz", hash = "sha256:70e4990bb793b421b8f09bdef5dcbadc42a6c6b64c85f64bb83ccb6af8d1b44d", size = 84629, upload-time = "2026-12-28T17:45:22.63Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4c/fc/2e71efe00d3837c44e8a0ac0f481dd7070dec00c984183ac0b1cb53aae32/kap_client-1.3.0-py3-none-any.whl", hash = "sha256:cd114219508555d297e834118fec69bf68807d792801bbd02d521fb2c1da7544", size = 25193, upload-time = "2026-12-28T09:05:02.814Z" },
+    { url = "https://files.pythonhosted.org/packages/04/16/f9172193cc19534dcb6c6b1bd0276456c17346227c71cc1171462e1ba02d/kap_client-1.4.0-py3-none-any.whl", hash = "sha256:61875082ec5608a5b94990166fcad29a3ccd4c17d77ef7dd265046ca9224bae7", size = 30575, upload-time = "2026-12-28T17:45:21.43Z" },
 ]
 
 [[package]]

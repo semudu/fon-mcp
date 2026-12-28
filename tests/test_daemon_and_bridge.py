@@ -120,7 +120,7 @@ async def test_streamable_http_mcp_end_to_end(tmp_path) -> None:
             assert init.serverInfo.name == "fon-mcp"
 
             tools_res = await session.list_tools()
-            assert len(tools_res.tools) == 29
+            assert len(tools_res.tools) == 34
 
             resources_res = await session.list_resources()
             uris = {str(r.uri) for r in resources_res.resources}
@@ -163,7 +163,7 @@ async def test_stdio_to_http_bridge_end_to_end(tmp_path) -> None:
             async with ClientSession(b2c_recv, c2b_send) as session:
                 await session.initialize()
                 tools_res = await session.list_tools()
-                assert len(tools_res.tools) == 29
+                assert len(tools_res.tools) == 34
 
                 wl_res = await session.call_tool(
                     "manage_watchlist", {"action": "add", "fund_code": "aak", "priority": 2}

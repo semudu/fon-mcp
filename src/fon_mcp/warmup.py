@@ -149,6 +149,7 @@ def _warmup_kap_fund_groups(cfg) -> None:
                         "title": f.title,
                         "fund_type": f.fund_type,
                         "is_active": f.is_active,
+                        "permalink": getattr(f, "permalink", ""),
                     }
                     for f in funds
                 ]

@@ -10,7 +10,7 @@
 
 **fon-mcp** is a local-first **Turkish investment fund market intelligence server & MCP** combining [TEFAS](https://www.tefas.gov.tr) (mutual funds, BEFAS pension funds, ETFs) and [KAP](https://www.kap.org.tr) (official disclosures & PDF reports) with a persistent DuckDB warehouse (`market.duckdb`).
 
-It exposes **29 MCP tools**, **4 MCP resources**, **4 workflow prompts**, a **Streamable HTTP daemon** (`fon-mcp serve`), an automatic **`stdio ↔ HTTP` bridge**, and a composable Python library API (`FonEngine`) for embedding into custom agents or companion apps.
+It exposes **34 MCP tools**, **4 MCP resources**, **4 workflow prompts**, a **Streamable HTTP daemon** (`fon-mcp serve`), an automatic **`stdio ↔ HTTP` bridge**, portable ZSTD Parquet warehouse `export`/`import`, and a composable Python library API (`FonEngine`) for embedding into custom agents or companion apps.
 
 ---
 
@@ -129,18 +129,24 @@ When `fon-mcp serve` (or the Podman/Docker container) is running on `127.0.0.1:8
 
 ---
 
-## 🛠️ MCP Tools (29) & Resources (4)
+## 🛠️ MCP Tools (34) & Resources (4)
 
 | Category | Count | Tools |
 |----------|-------|-------|
-| **TEFAS** | 6 | `get_fund_price_history`, `get_fund_snapshot`, `get_fund_allocation`, `list_fund_types`, `list_founders`, `search_funds` |
-| **KAP** | 9 | `list_kap_funds`, `get_fund_disclosures`, `search_disclosures`, `get_disclosure_detail`, `get_disclosure_attachments`, `download_attachment`, `get_fund_document`, `read_document_pages`, `search_document` |
+| **TEFAS** | 7 | `get_fund_price_history`, `get_fund_snapshot`, `get_fund_allocation`, `get_fund_profile`, `list_fund_types`, `list_founders`, `search_funds` |
+| **KAP** | 13 | `list_kap_funds`, `get_fund_disclosures`, `search_disclosures`, `get_disclosure_detail`, `get_disclosure_attachments`, `download_attachment`, `get_fund_document`, `read_document_pages`, `search_document`, `get_fund_holdings`, `analyze_fund_overlap`, `get_fund_expenses`, `get_expected_disclosures` |
 | **Analytics** | 9 | `calculate_metrics`, `get_fund_performance_summary`, `compare_with_benchmark`, `analyze_portfolio`, `compare_funds`, `correlate_funds`, `rank_funds`, `analyze_investor_flow`, `rank_by_investor_flow` |
 | **Admin & Sync** | 5 | `get_cache_status`, `refresh_fund`, `get_sync_status`, `trigger_sync`, `manage_watchlist` |
 
 **MCP Resources:** `fon://cache/status`, `fon://sync/status`, `fon://kap/subjects`, `fon://tefas/fund-types/{fund_type}`
 
 **Localhost Control Endpoints:** `GET /health`, `GET /api/status`, `GET /api/sync/status`, `POST /api/sync/trigger`, `GET|POST /api/watchlist`, `DELETE /api/watchlist/{fund_code}`
+
+**Portable Warehouse Export / Import (ZSTD Parquet ZIP):**
+```bash
+fon-mcp export --output market-backup.zip
+fon-mcp import market-backup.zip --mode merge
+```
 
 ---
 
