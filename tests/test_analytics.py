@@ -202,3 +202,283 @@ class TestCorrelateFunds:
     def test_no_data_returns_empty_matrix(self, tools):
         result = tools["correlate_funds"](["NONE1", "NONE2"], "2024-01-01", "2024-01-30")
         assert result["matrix"] == {}
+
+
+# ---------------------------------------------------------------------------
+# Test: composite metrics_cache + fund_type isolation + investor flows
+# ---------------------------------------------------------------------------
+
+
+def _seed_typed_prices(
+    fund_code: str,
+    start: str,
+    prices: list[float],
+    fund_type: str,
+    investors: list[int] | None = None,
+) -> None:
+    start_dt = date.fromisoformat(start)
+    rows = [
+        {
+            "date": (start_dt + timedelta(days=i)).isoformat(),
+            "price": p,
+            "portfolio_size": 1e9 + i * 1e7,
+            "share_count": 1e8,
+            "person_count": investors[i] if investors else 1000 + i * 10,
+        }
+        for i, p in enumerate(prices)
+    ]
+    db.price_cache_set(fund_code, rows, fund_type=fund_type)
+
+
+class TestMetricsCacheCompositeKey:
+    def test_different_risk_free_rate_recomputes(self, tools):
+        # Slightly varying daily returns so volatility > 0 and Sharpe is defined
+        prices = [10.0]
+        for i in range(1, 30):
+            prices.append(prices[-1] * (1.004 if i % 2 == 0 else 0.999))
+        _seed_prices("AAK", "2024-01-01", prices)
+
+        r1 = tools["calculate_metrics"]("AAK", "2024-01-01", "2024-01-30", risk_free_rate=0.10)
+        r2 = tools["calculate_metrics"]("AAK", "2024-01-01", "2024-01-30", risk_free_rate=0.50)
+
+        assert r1["source"] == "api"
+        assert r2["source"] == "api"
+        assert r1["risk_free_rate_used"] == 0.10
+        assert r2["risk_free_rate_used"] == 0.50
+        assert r1["sharpe_ratio"] is not None
+        assert r2["sharpe_ratio"] is not None
+        assert r1["sharpe_ratio"] != r2["sharpe_ratio"]
+
+
+class TestRankAndInvestorFlow:
+    def test_rank_funds_isolates_fund_type(self, tools):
+        start = (date.today() - timedelta(days=40)).isoformat()
+        prices = [10.0 + i * 0.1 for i in range(35)]
+        _seed_typed_prices("YAT1", start, prices, fund_type="YAT")
+        _seed_typed_prices("BYF1", start, prices, fund_type="BYF")
+
+        result = tools["rank_funds"](fund_type="BYF", period_days=40)
+        codes = [item["fund_code"] for item in result["ranked"]]
+        assert codes == ["BYF1"]
+
+    def test_rank_funds_skips_tefas_on_fresh_repeat(self, tools):
+        start = (date.today() - timedelta(days=40)).isoformat()
+        prices = [10.0 + i * 0.1 for i in range(35)]
+        _seed_typed_prices("BYF2", start, prices, fund_type="BYF")
+
+        with patch("fon_mcp.tools.analytics.fetch_with_fallback", return_value={}) as mock_fetch:
+            r1 = tools["rank_funds"](fund_type="BYF", period_days=40)
+            r2 = tools["rank_funds"](fund_type="BYF", period_days=40)
+
+        assert len(r1["ranked"]) == 1
+        assert len(r2["ranked"]) == 1
+        assert mock_fetch.call_count == 1
+
+    def test_analyze_investor_flow(self, tools):
+        prices = [10.0 + i * 0.05 for i in range(10)]
+        investors = [100 + i * 20 for i in range(10)]
+        _seed_typed_prices("FLW", "2025-01-01", prices, fund_type="YAT", investors=investors)
+
+        result = tools["analyze_investor_flow"]("FLW", "2025-01-01", "2025-01-10")
+        assert result["investors"]["start"] == 100
+        assert result["investors"]["end"] == 280
+        assert result["investors"]["delta"] == 180
+        assert result["investors"]["pct_change"] == 180.0
+
+    def test_rank_by_investor_flow_isolates_fund_type(self, tools):
+        start = (date.today() - timedelta(days=15)).isoformat()
+        prices = [10.0 + i * 0.05 for i in range(10)]
+        _seed_typed_prices(
+            "YATFLW", start, prices, fund_type="YAT", investors=[100 + i * 50 for i in range(10)]
+        )
+        _seed_typed_prices(
+            "EMKFLW", start, prices, fund_type="EMK", investors=[200 + i * 10 for i in range(10)]
+        )
+
+        result = tools["rank_by_investor_flow"](fund_type="EMK", period_days=20)
+        codes = [item["fund_code"] for item in result["ranked"]]
+        assert codes == ["EMKFLW"]
+
+
+# ---------------------------------------------------------------------------
+# Test: Phase 3 — extended risk metrics, summary, benchmark, portfolio
+# ---------------------------------------------------------------------------
+
+
+class TestExtendedRiskMetrics:
+    def test_drawdown_recovery_and_sortino_calmar(self, tools):
+        # V-shaped series: peaks at day 5 (12.0), drops to day 10 (9.0 = -25%), recovers at day 15 (12.5)
+        prices = [
+            10.0,
+            10.5,
+            11.0,
+            11.2,
+            11.5,
+            12.0,  # peak (2025-01-06)
+            11.0,
+            10.5,
+            10.0,
+            9.5,
+            9.0,  # trough (2025-01-11)
+            9.8,
+            10.6,
+            11.2,
+            11.8,
+            12.5,  # recovery (2025-01-16)
+            12.8,
+            13.0,
+        ]
+        _seed_prices("VSH", "2025-01-01", prices)
+
+        r = tools["calculate_metrics"]("VSH", "2025-01-01", "2025-01-18", risk_free_rate=0.0)
+
+        assert r["max_drawdown_pct"] == pytest.approx(-25.0, abs=0.01)
+        assert r["max_drawdown_peak_date"] == "2025-01-06"
+        assert r["max_drawdown_trough_date"] == "2025-01-11"
+        assert r["max_drawdown_recovery_date"] == "2025-01-16"
+        assert r["max_drawdown_recovery_days"] == 10
+        assert r["sortino_ratio"] is not None
+        assert r["calmar_ratio"] is not None
+        assert r["positive_days_pct"] > 50.0
+        assert r["best_day_pct"] > 0
+        assert r["worst_day_pct"] < 0
+
+    def test_unrecovered_drawdown_has_none_recovery(self, tools):
+        prices = [10.0, 12.0, 11.0, 10.0, 9.0, 9.5]
+        _seed_prices("UNR", "2025-01-01", prices)
+
+        r = tools["calculate_metrics"]("UNR", "2025-01-01", "2025-01-06", risk_free_rate=0.0)
+
+        assert r["max_drawdown_pct"] == pytest.approx(-25.0, abs=0.01)
+        assert r["max_drawdown_peak_date"] == "2025-01-02"
+        assert r["max_drawdown_trough_date"] == "2025-01-05"
+        assert r["max_drawdown_recovery_date"] is None
+        assert r["max_drawdown_recovery_days"] is None
+
+
+class TestFundPerformanceSummary:
+    def test_full_year_summary_populates_all_windows_and_monthly(self, tools):
+        as_of = "2026-06-30"
+        start = "2025-06-25"
+        prices = [10.0]
+        for i in range(1, 371):
+            prices.append(prices[-1] * (1.003 if i % 3 != 0 else 0.998))
+        _seed_prices("SUM1", start, prices)
+
+        r = tools["get_fund_performance_summary"]("SUM1", risk_free_rate=0.10, as_of_date=as_of)
+
+        assert r["fund_code"] == "SUM1"
+        assert set(r["periods"].keys()) == {"1M", "3M", "6M", "YTD", "1Y"}
+        for key in ("1M", "3M", "6M", "YTD", "1Y"):
+            assert "insufficient_data" not in r["periods"][key]
+            assert "total_return_pct" in r["periods"][key]
+        assert len(r["monthly_returns"]["months"]) == 12
+        assert r["monthly_returns"]["best_month"] is not None
+        assert r["risk_summary"] is not None
+        assert r["latest"]["price"] > 0
+
+    def test_young_fund_marks_long_windows_insufficient(self, tools):
+        as_of = "2026-06-30"
+        as_of_dt = date.fromisoformat(as_of)
+        start = (as_of_dt - timedelta(days=45)).isoformat()
+        prices = [10.0 * (1.002**i) for i in range(46)]
+        start_dt = date.fromisoformat(start)
+        rows = [
+            {
+                "date": (start_dt + timedelta(days=i)).isoformat(),
+                "price": p,
+                "portfolio_size": 1e9,
+                "share_count": 1e8,
+                "person_count": 1000,
+            }
+            for i, p in enumerate(prices)
+        ]
+        # Simulate real _ensure_prices: requested 366-day window recorded, only 46 days exist
+        db.price_cache_set(
+            "YNG",
+            rows,
+            start_date=(as_of_dt - timedelta(days=366)).isoformat(),
+            end_date=as_of,
+        )
+
+        r = tools["get_fund_performance_summary"]("YNG", risk_free_rate=0.10, as_of_date=as_of)
+
+        assert "insufficient_data" not in r["periods"]["1M"]
+        assert r["periods"]["6M"]["insufficient_data"] is True
+        assert r["periods"]["1Y"]["insufficient_data"] is True
+
+
+class TestCompareWithBenchmark:
+    def test_identical_series_beta_one_excess_zero(self, tools):
+        prices = [10.0]
+        for i in range(1, 40):
+            prices.append(prices[-1] * (1.01 if i % 2 == 0 else 0.995))
+        _seed_prices("FND", "2025-01-01", prices)
+        _seed_prices("BMK", "2025-01-01", [p * 5.0 for p in prices])
+
+        r = tools["compare_with_benchmark"](
+            "FND", "BMK", "2025-01-01", "2025-02-09", risk_free_rate=0.10
+        )
+
+        rel = r["relative_metrics"]
+        assert rel["beta"] == pytest.approx(1.0, abs=0.001)
+        assert rel["correlation"] == pytest.approx(1.0, abs=0.001)
+        assert rel["r_squared"] == pytest.approx(1.0, abs=0.001)
+        assert rel["excess_total_return_pct"] == pytest.approx(0.0, abs=0.01)
+
+    def test_double_beta_and_capture_ratios(self, tools):
+        bmk_prices = [100.0]
+        fnd_prices = [100.0]
+        for i in range(1, 40):
+            ret = 0.01 if i % 2 == 0 else -0.006
+            bmk_prices.append(bmk_prices[-1] * (1.0 + ret))
+            fnd_prices.append(fnd_prices[-1] * (1.0 + 2.0 * ret))
+
+        _seed_prices("LEV", "2025-01-01", fnd_prices)
+        _seed_prices("IDX", "2025-01-01", bmk_prices)
+
+        r = tools["compare_with_benchmark"](
+            "LEV", "IDX", "2025-01-01", "2025-02-09", risk_free_rate=0.0
+        )
+
+        rel = r["relative_metrics"]
+        assert rel["beta"] == pytest.approx(2.0, abs=0.01)
+        assert rel["upside_capture_pct"] == pytest.approx(200.0, abs=0.5)
+        assert rel["downside_capture_pct"] == pytest.approx(200.0, abs=0.5)
+
+
+class TestAnalyzePortfolio:
+    def test_normalizes_tl_amounts_and_diversification_ratio(self, tools):
+        up = [10.0]
+        dn = [10.0]
+        for i in range(1, 40):
+            r_up = 0.02 if i % 2 == 0 else -0.01
+            r_dn = -0.01 if i % 2 == 0 else 0.02
+            up.append(up[-1] * (1.0 + r_up))
+            dn.append(dn[-1] * (1.0 + r_dn))
+        _seed_prices("PA", "2025-01-01", up)
+        _seed_prices("PB", "2025-01-01", dn)
+
+        # TL amounts 300k / 100k -> 75% / 25%
+        r = tools["analyze_portfolio"](
+            {"pa": 300_000, "pb": 100_000},
+            "2025-01-01",
+            "2025-02-09",
+            risk_free_rate=0.0,
+            benchmark_code="PA",
+        )
+
+        assert r["diversification_ratio"] is not None
+        assert r["diversification_ratio"] > 1.0
+        by_code = {h["fund_code"]: h for h in r["holdings_breakdown"]}
+        assert by_code["PA"]["weight_pct"] == pytest.approx(75.0, abs=0.01)
+        assert by_code["PB"]["weight_pct"] == pytest.approx(25.0, abs=0.01)
+        risk_sum = sum(h["risk_contribution_pct"] for h in r["holdings_breakdown"])
+        assert risk_sum == pytest.approx(100.0, abs=0.2)
+        assert r["correlation_highlights"] is not None
+        assert r["benchmark_comparison"] is not None
+        assert r["benchmark_comparison"]["benchmark_code"] == "PA"
+
+    def test_invalid_holdings_returns_error(self, tools):
+        assert "error" in tools["analyze_portfolio"]({}, "2025-01-01", "2025-01-31")
+        assert "error" in tools["analyze_portfolio"]({"AAK": -5}, "2025-01-01", "2025-01-31")

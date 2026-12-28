@@ -7,6 +7,7 @@ loglara yazılır.  Cache TTL dolmadıkça aynı veri tekrar çekilmez.
 from __future__ import annotations
 
 import logging
+import threading
 
 from kap_client import Kap
 from tefas_client import Tefas
@@ -22,6 +23,9 @@ _TEFAS_FOUNDER_TYPES = ["YAT", "EMK"]
 # KAP fon grupları
 _KAP_FUND_GROUPS = ["BYF", "YF", "EYF", "OKS", "YYF"]
 
+# Startup thread'i ile ilk KAP tool çağrısının aynı anda API'ye gitmesini önler
+_kap_warmup_lock = threading.Lock()
+
 
 def run(cfg) -> None:
     """Tüm statik lookup verilerini cache'e yükler.
@@ -33,6 +37,26 @@ def run(cfg) -> None:
     _warmup_tefas_founders(cfg)
     _warmup_kap_fund_groups(cfg)
     logger.info("Cache warmup tamamlandı.")
+
+
+def run_in_background(cfg) -> threading.Thread:
+    """Cache warmup'ı arka plan daemon thread'inde başlatır.
+
+    MCP `initialize` el sıkışmasının ağ istekleri nedeniyle bloklanmasını önler.
+    """
+
+    def _target() -> None:
+        try:
+            run(cfg)
+        except Exception:
+            logger.warning(
+                "Arka plan cache warmup tamamlanamadı; sunucu çalışmaya devam ediyor.",
+                exc_info=True,
+            )
+
+    t = threading.Thread(target=_target, daemon=True, name="cache-warmup")
+    t.start()
+    return t
 
 
 # ---------------------------------------------------------------------------
@@ -88,32 +112,33 @@ def _warmup_tefas_founders(cfg) -> None:
 
 
 def _warmup_kap_fund_groups(cfg) -> None:
-    needs = [
-        grp
-        for grp in _KAP_FUND_GROUPS
-        if db.cache_get(
-            "fund_list_cache", "cache_key", f"kap_funds:{grp}:active", cfg.cache_ttl_fund_list
-        )
-        is None
-    ]
-    if not needs:
-        return
-    logger.info("KAP fon listeleri çekiliyor: %s", needs)
-    with Kap() as kap:
-        for grp in needs:
-            try:
-                funds = kap.fetch_funds(grp, include_liquidated=False)
-                result = [
-                    {
-                        "oid": f.oid,
-                        "code": f.code,
-                        "title": f.title,
-                        "fund_type": f.fund_type,
-                        "is_active": f.is_active,
-                    }
-                    for f in funds
-                ]
-                db.cache_set("fund_list_cache", "cache_key", f"kap_funds:{grp}:active", result)
-                logger.info("KAP %s: %d fon cache'e yazıldı", grp, len(result))
-            except Exception:
-                logger.warning("KAP fon listesi çekilemedi (%s)", grp, exc_info=True)
+    with _kap_warmup_lock:
+        needs = [
+            grp
+            for grp in _KAP_FUND_GROUPS
+            if db.cache_get(
+                "fund_list_cache", "cache_key", f"kap_funds:{grp}:active", cfg.cache_ttl_fund_list
+            )
+            is None
+        ]
+        if not needs:
+            return
+        logger.info("KAP fon listeleri çekiliyor: %s", needs)
+        with Kap() as kap:
+            for grp in needs:
+                try:
+                    funds = kap.fetch_funds(grp, include_liquidated=False)
+                    result = [
+                        {
+                            "oid": f.oid,
+                            "code": f.code,
+                            "title": f.title,
+                            "fund_type": f.fund_type,
+                            "is_active": f.is_active,
+                        }
+                        for f in funds
+                    ]
+                    db.cache_set("fund_list_cache", "cache_key", f"kap_funds:{grp}:active", result)
+                    logger.info("KAP %s: %d fon cache'e yazıldı", grp, len(result))
+                except Exception:
+                    logger.warning("KAP fon listesi çekilemedi (%s)", grp, exc_info=True)

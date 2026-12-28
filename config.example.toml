@@ -22,7 +22,7 @@
 
 # Startup sırasında GitHub Releases API'den yeni versiyon olup olmadığını kontrol eder.
 # Boş bırakılırsa kontrol yapılmaz.
-# github_repo = "your-org/fon-mcp"
+# github_repo = "semudu/fon-mcp"
 
 # ─── Analitik ────────────────────────────────────────────────────────────────
 
@@ -49,6 +49,9 @@
 
 # KAP bildirim detayı (get_disclosure_detail) — 30 gün (yayımlanan bildirimler değişmez)
 # cache_ttl_disclosure_detail = 2592000
+
+# İndirilen KAP ekleri Markdown cache (download_attachment, get_fund_document) — 30 gün
+# cache_ttl_document = 2592000
 
 # Performans metrikleri (calculate_metrics) — 24 saat
 # cache_ttl_metrics = 86400

@@ -263,3 +263,49 @@ class TestSearchFunds:
             result = tools["search_funds"](name_filter="altın")
 
         assert len(result["funds"]) >= 1
+
+    def test_turkish_case_insensitive_search(self, tools):
+        code, fund_mock = self._make_fund_mock("TI1", "İŞ PORTFÖY PARA PİYASASI FONU")
+
+        mock_tefas = MagicMock()
+        mock_tefas.__enter__ = MagicMock(return_value=mock_tefas)
+        mock_tefas.__exit__ = MagicMock(return_value=False)
+        mock_tefas.fetch.return_value = {code: fund_mock}
+
+        with patch("fon_mcp._tefas_utils.Tefas", return_value=mock_tefas):
+            result = tools["search_funds"](name_filter="iş")
+
+        assert len(result["funds"]) == 1
+        assert result["funds"][0]["fund_code"] == "TI1"
+
+    def test_generic_search_uses_fund_catalog_cache(self, tools):
+        code, fund_mock = self._make_fund_mock("GOLD", "Altın Fonu")
+
+        mock_tefas = MagicMock()
+        mock_tefas.__enter__ = MagicMock(return_value=mock_tefas)
+        mock_tefas.__exit__ = MagicMock(return_value=False)
+        mock_tefas.fetch.return_value = {code: fund_mock}
+
+        with patch("fon_mcp._tefas_utils.Tefas", return_value=mock_tefas):
+            r1 = tools["search_funds"](name_filter="altın")
+            r2 = tools["search_funds"](name_filter="altın")
+
+        assert r1["source"] == "api"
+        assert r2["source"] == "cache"
+        assert len(r2["funds"]) == 1
+        mock_tefas.fetch.assert_called_once()
+
+
+class TestToolAnnotations:
+    def test_all_21_tools_have_annotations(self, mcp):
+        from fon_mcp.tools import admin, analytics, kap
+
+        tefas.register(mcp)
+        kap.register(mcp)
+        analytics.register(mcp)
+        admin.register(mcp)
+
+        assert len(mcp.tools) == 26
+        for name in mcp.tools:
+            ann = mcp.annotations.get(name)
+            assert ann is not None, f"Tool '{name}' missing ToolAnnotations"

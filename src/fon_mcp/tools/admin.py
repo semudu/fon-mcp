@@ -6,24 +6,31 @@ import logging
 from datetime import date, timedelta
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 from tefas_client import Tefas
 
 from fon_mcp import _db as db
+from fon_mcp._tefas_utils import fetch_with_fallback
 
 logger = logging.getLogger(__name__)
 
+_READ_ONLY_LOCAL = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=False)
+_REFRESH = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
+)
+
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
+    @mcp.tool(annotations=_READ_ONLY_LOCAL)
     def get_cache_status() -> dict:
-        """DuckDB cache durumunu gösterir: her tablodaki satır sayısı ve DB dosya boyutu.
+        """DuckDB cache durumunu gösterir: her tablodaki satır sayısı, DB yolu ve boyutu.
 
         Returns:
-            {tables: {table_name: row_count}, db_size_mb: float, db_file: str}
+            {table_name: {rows: int}, db_file: str, db_file_size_mb: float}
         """
         return db.cache_status()
 
-    @mcp.tool()
+    @mcp.tool(annotations=_REFRESH)
     def refresh_fund(fund_code: str, price_history_days: int = 365) -> dict:
         """Bir fonun cache verisini temizler ve yeniden çeker (cache warm-up).
 
@@ -68,14 +75,12 @@ def register(mcp: FastMCP) -> None:
         except Exception as e:
             logger.warning("Snapshot refresh failed for %s: %s", code, e)
 
-        # Refresh price history
+        # Refresh price history with holiday/zero-price rollback
         end_date = date.today()
         start_date = end_date - timedelta(days=price_history_days)
         price_days = 0
         try:
-            with Tefas() as tefas:
-                funds = tefas.fetch(code, start_date=start_date, end_date=end_date)
-
+            funds = fetch_with_fallback(code, start_date, end_date)
             if code in funds:
                 fund = funds[code]
                 rows = [
@@ -88,7 +93,12 @@ def register(mcp: FastMCP) -> None:
                     }
                     for h in fund.history
                 ]
-                db.price_cache_set(code, rows)
+                db.price_cache_set(
+                    code,
+                    rows,
+                    start_date=start_date.isoformat(),
+                    end_date=end_date.isoformat(),
+                )
                 price_days = len(rows)
         except Exception as e:
             logger.warning("Price history refresh failed for %s: %s", code, e)

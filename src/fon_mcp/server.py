@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 
@@ -39,18 +40,29 @@ Bu sunucu Türkiye'deki yatırım fonlarına (TEFAS) ve KAP bildirimlerine eriş
 ### Canlı fiyat / getiri / sıralama
 → `get_fund_snapshot(fund_code)` — güncel NAV, getiri, sıralama
 
-### Fiyat geçmişi ve performans metrikleri
-1. `get_fund_price_history(fund_code, start_date, end_date)`
-2. `calculate_metrics(fund_code, start_date, end_date)` — CAGR, Sharpe, drawdown
+### Fiyat geçmişi, çoklu dönem özeti ve performans metrikleri
+1. `get_fund_performance_summary(fund_code)` — tek çağrıda 1M/3M/6M/YTD/1Y, aylık getiriler, drawdown toparlanması
+2. `get_fund_price_history(fund_code, start_date, end_date)`
+3. `calculate_metrics(fund_code, start_date, end_date)` — CAGR, Sharpe, Sortino, Calmar, drawdown toparlanma
+4. `compare_with_benchmark(fund_code, benchmark_code, start_date, end_date)` — Beta, Alpha, R², tracking error, capture
+5. `analyze_portfolio(holdings, start_date, end_date, benchmark_code=...)` — ağırlık/TL tutarıyla portföy risk & çeşitlendirme analizi
 
 ### Portföy dağılımı (canlı sayısal veri)
 → `get_fund_allocation(fund_code)` — hisse/bono/altın/döviz dağılımı, TEFAS'tan
 
-### KAP'tan resmi PDF belge (tek adım)
-→ `get_fund_document(fund_code, document_type)` — en son belgeyi bulur, indirir, Markdown döndürür
+### KAP'tan resmi PDF belge (tek adım + sayfa/arama)
+→ `get_fund_document(fund_code, document_type, report_index=0)` — belgeyi bulur, tablo sütunlarını ` | ` ile koruyarak çıkarır, `outline` (içindekiler) ve ilk sayfaları döndürür.
+
+  Haftalık/aylık rapor karşılaştırması için:
+  - `report_index=0` → en son rapor
+  - `report_index=1` → bir önceki rapor (dönemler `available_reports` alanında listelenir)
+
+  Büyük belgelerde (60–800+ sayfa) tüm metni yüklemek yerine:
+  - `search_document(url, query)` → hisse kodu, ISIN veya gider kalemi ara (Türkçe duyarsız)
+  - `read_document_pages(url, start_page, end_page)` → `outline`'daki ilgili sayfaları oku (en fazla 20 sayfa/çağrı)
 
   Kabul edilen `document_type` değerleri:
-  - "portföy" → Kesinleşen Portföy Bilgileri raporu
+  - "portföy" → Portföy Dağılım Raporu (BYF/özel fonlar için "kesinleşen portföy")
   - "izahname" → Fon izahnamesi
   - "yatırımcı bilgi formu" veya "kid" → Sürekli Bilgilendirme Formu
   - "performans" → Performans Sunum Raporu
@@ -78,7 +90,9 @@ Bu sunucu Türkiye'deki yatırım fonlarına (TEFAS) ve KAP bildirimlerine eriş
 | Kullanıcı sorusu | Doğru araç |
 |---|---|
 | "X fonunun fiyatı ne?" | `get_fund_snapshot` |
-| "X fonu son 1 yılda ne kadar kazandırdı?" | `calculate_metrics` |
+| "X fonu son 1 yılda ne kadar kazandırdı?" | `get_fund_performance_summary` veya `calculate_metrics` |
+| "X fonunu Y (benchmark) fonuna göre değerlendir" | `compare_with_benchmark` |
+| "Elimdeki fon portföyünün riski/çeşitlendirmesi nasıl?" | `analyze_portfolio` |
 | "X fonunun portföy dağılımı?" | `get_fund_allocation` (TEFAS, canlı) |
 | "X fonunun KAP portföy raporu?" | `get_fund_document(…, "portföy")` |
 | "X fonunun izahnamesi?" | `get_fund_document(…, "izahname")` |
@@ -98,6 +112,54 @@ Bu sunucu Türkiye'deki yatırım fonlarına (TEFAS) ve KAP bildirimlerine eriş
 )
 
 
+def _register_resources(target_mcp: FastMCP, cfg) -> None:
+    """Salt-okunur MCP resource'larını kaydeder."""
+
+    @target_mcp.resource(
+        "fon://cache/status",
+        name="cache_status",
+        description="DuckDB cache tablo satır sayıları ve dosya boyutu.",
+        mime_type="application/json",
+    )
+    def cache_status_resource() -> str:
+        return json.dumps(db.cache_status(), ensure_ascii=False, indent=2)
+
+    @target_mcp.resource(
+        "fon://kap/subjects",
+        name="kap_subjects",
+        description="KAP bildirim konusu etiketleri ve kabul edilen doğal dil takma adları.",
+        mime_type="application/json",
+    )
+    def kap_subjects_resource() -> str:
+        payload = {
+            "subjects": kap.SUBJECT_LABELS,
+            "aliases": kap.SUBJECT_ALIASES,
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    @target_mcp.resource(
+        "fon://tefas/fund-types/{fund_type}",
+        name="tefas_fund_types",
+        description="Cache'deki TEFAS şemsiye fon türleri (YAT, EMK veya BYF).",
+        mime_type="application/json",
+    )
+    def tefas_fund_types_resource(fund_type: str) -> str:
+        ft = fund_type.strip().upper()
+        cached_json = db.cache_get(
+            "fund_list_cache", "cache_key", f"fund_types:{ft}", cfg.cache_ttl_fund_list
+        )
+        if cached_json:
+            payload = {"fund_type": ft, "types": json.loads(cached_json), "source": "cache"}
+        else:
+            payload = {
+                "fund_type": ft,
+                "types": [],
+                "source": "cache_miss",
+                "note": f"'{ft}' için cache henüz ısınmamış; list_fund_types aracını çağırın.",
+            }
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
 def main() -> None:
     cfg = settings()
 
@@ -106,17 +168,17 @@ def main() -> None:
 
     check_in_background(cfg.github_repo)
 
-    try:
-        warmup.run(cfg)
-    except Exception:
-        logger.warning("Cache warmup tamamlanamadı; sunucu çalışmaya devam ediyor.", exc_info=True)
-
     tefas.register(mcp)
     kap.register(mcp)
     analytics.register(mcp)
     admin.register(mcp)
+    _register_resources(mcp, cfg)
 
-    logger.info("Araçlar yüklendi. TEFAS: 6 | KAP: 7 | Analitik: 6 | Admin: 2 | Toplam: 21")
+    warmup.run_in_background(cfg)
+
+    logger.info(
+        "Araçlar yüklendi. TEFAS: 6 | KAP: 9 | Analitik: 9 | Admin: 2 | Toplam: 26 | Resources: 3"
+    )
 
     # --- MCP Prompts: common workflow templates ---
     @mcp.prompt()
@@ -156,10 +218,10 @@ def main() -> None:
         return (
             f"{fon_kodu} fonunun {baslangic}–{bitis} dönemindeki performansını analiz et. "
             f"Şu adımları takip et:\n"
-            f"1. get_fund_price_history ile fiyat geçmişini al\n"
-            f"2. calculate_metrics ile CAGR, Sharpe, volatilite ve max drawdown hesapla\n"
+            f"1. get_fund_performance_summary ile 1M/3M/6M/YTD/1Y ve aylık getiri özetini al\n"
+            f"2. calculate_metrics ile {baslangic}–{bitis} dönemi için CAGR, Sharpe, Sortino, Calmar ve max drawdown toparlanmasını hesapla\n"
             f"3. get_fund_snapshot ile güncel durumu kontrol et\n"
-            f"Sonuçları yorumla ve risk-getiri dengesi hakkında yorum yap."
+            f"Sonuçları yorumla ve risk-getiri dengesi hakkında değerlendirme yap."
         )
 
     mcp.run()

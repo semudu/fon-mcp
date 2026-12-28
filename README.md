@@ -2,7 +2,7 @@
 
 **Model Context Protocol (MCP) sunucusu — Türk yatırım fonu verileri (TEFAS + KAP)**
 
-LLM'lerin [TEFAS](https://www.tefas.gov.tr) ve [KAP](https://www.kap.org.tr) verilerine doğrudan erişmesini sağlar. Fon fiyat geçmişi, portföy dağılımı, performans metrikleri, yatırımcı akış analizi ve KAP bildirimleri için 21 MCP aracı içerir. Tüm veriler yerel DuckDB cache'inde saklanır; tekrar sorgularda API çağrısı yapılmaz.
+LLM'lerin [TEFAS](https://www.tefas.gov.tr) ve [KAP](https://www.kap.org.tr) verilerine doğrudan erişmesini sağlar. Fon fiyat geçmişi, portföy dağılımı, performans metrikleri, yatırımcı akış analizi ve KAP bildirimleri için 26 MCP aracı içerir. Tüm veriler yerel DuckDB cache'inde saklanır; tekrar sorgularda API çağrısı yapılmaz.
 
 ---
 
@@ -18,7 +18,7 @@ LLM'lerin [TEFAS](https://www.tefas.gov.tr) ve [KAP](https://www.kap.org.tr) ver
 | `list_founders` | Fon kurucuları |
 | `search_funds` | Fon kodu, şemsiye türü veya isim filtresiyle arama |
 
-### KAP (7 araç)
+### KAP (9 araç)
 | Araç | Açıklama |
 |------|----------|
 | `list_kap_funds` | KAP'ta kayıtlı fonlar (BYF, YF, EYF…) |
@@ -26,18 +26,23 @@ LLM'lerin [TEFAS](https://www.tefas.gov.tr) ve [KAP](https://www.kap.org.tr) ver
 | `search_disclosures` | Cache'lenmiş bildirimlerde tam metin arama |
 | `get_disclosure_detail` | Bildirim sayfasının tam metin içeriği |
 | `get_disclosure_attachments` | Bildirimin dosya eklerini listele |
-| `download_attachment` | KAP bildirim ekini indir (PDF/DOCX → Markdown) |
-| `get_fund_document` | Fonun belirli türdeki son belgesini Markdown olarak getir |
+| `download_attachment` | KAP bildirim ekini indir (tablo-korumalı sayfa bazlı çıkarım + `outline`) |
+| `get_fund_document` | Fonun son veya önceki (`report_index`) KAP belgesini getir |
+| `read_document_pages` | Büyük KAP belgesinin belirli sayfa aralığını oku (max 20 sayfa) |
+| `search_document` | KAP belgesi içinde Türkçe büyük/küçük harf duyarsız arama |
 
-### Analitik (6 araç)
+### Analitik (9 araç)
 | Araç | Açıklama |
 |------|----------|
-| `calculate_metrics` | CAGR, volatilite, max drawdown, Sharpe oranı |
-| `compare_funds` | İki fon arasında metrik karşılaştırması |
-| `correlate_funds` | İki fonun fiyat korelasyonu |
-| `rank_funds` | Birden fazla fonun performans sıralaması |
+| `calculate_metrics` | CAGR, volatilite, max drawdown + toparlanma, Sharpe, Sortino, Calmar |
+| `get_fund_performance_summary` | Tek çağrıda 1M/3M/6M/YTD/1Y özeti, aylık getiriler ve risk özeti |
+| `compare_with_benchmark` | Referans TEFAS fonuna göre Beta, Alpha, R², tracking error, capture |
+| `analyze_portfolio` | Çoklu fon portföyünün risk/getiri, çeşitlendirme ve risk katkısı analizi |
+| `compare_funds` | Birden fazla fon arasında metrik karşılaştırması |
+| `correlate_funds` | Fonların günlük getiri korelasyon matrisi |
+| `rank_funds` | Fonları metriğe göre sıralama (opsiyonel şemsiye/kurucu filtreli) |
 | `analyze_investor_flow` | Dönemsel yatırımcı sayısı ve AUM değişim analizi |
-| `rank_by_investor_flow` | Cache'deki tüm fonları yatırımcı/AUM akışına göre sırala |
+| `rank_by_investor_flow` | Fonları yatırımcı/AUM akışına göre sıralama |
 
 ### Admin (2 araç)
 | Araç | Açıklama |
@@ -85,7 +90,7 @@ fon-mcp
 ### Yöntem 3 — Kaynak koddan (geliştirici)
 
 ```bash
-git clone https://github.com/your-org/fon-mcp
+git clone https://github.com/semudu/fon-mcp
 cd fon-mcp
 uv sync
 uv run fon-mcp
@@ -96,13 +101,13 @@ uv run fon-mcp
 ```bash
 docker run -i --rm \
   -v fon_mcp_data:/data \
-  ghcr.io/your-org/fon-mcp
+  ghcr.io/semudu/fon-mcp
 ```
 
 #### Docker Compose
 
 ```bash
-git clone https://github.com/your-org/fon-mcp
+git clone https://github.com/semudu/fon-mcp
 cd fon-mcp
 docker compose up --build
 ```
@@ -140,6 +145,7 @@ Tüm ayarlar üç kanaldan verilebilir (öncelik sırası):
 | `FON_MCP_CACHE_TTL_FUND_LIST` | `int` | `604800` | `list_kap_funds`, `search_funds` gibi fon listelerinin cache süresi (saniye). Varsayılan: 7 gün. |
 | `FON_MCP_CACHE_TTL_DISCLOSURE` | `int` | `3600` | `get_fund_disclosures` sonuçlarının cache süresi (saniye). Varsayılan: 1 saat. |
 | `FON_MCP_CACHE_TTL_DISCLOSURE_DETAIL` | `int` | `2592000` | `get_disclosure_detail` içeriğinin cache süresi (saniye). Yayımlanan bildirimler değişmediği için varsayılan: 30 gün. |
+| `FON_MCP_CACHE_TTL_DOCUMENT` | `int` | `2592000` | İndirilen KAP eklerinin (`download_attachment`, `get_fund_document`) Markdown cache süresi (saniye). Varsayılan: 30 gün. |
 | `FON_MCP_CACHE_TTL_METRICS` | `int` | `86400` | `calculate_metrics` sonuçlarının cache süresi (saniye). Varsayılan: 1 gün. |
 
 ### config.toml
@@ -160,6 +166,7 @@ cache_ttl_allocation         = 86400      # 1 gün
 cache_ttl_fund_list          = 604800     # 7 gün
 cache_ttl_disclosure         = 3600       # 1 saat
 cache_ttl_disclosure_detail  = 2592000    # 30 gün
+cache_ttl_document           = 2592000    # 30 gün
 cache_ttl_metrics            = 86400      # 1 gün
 ```
 
@@ -205,7 +212,7 @@ Her istemci için iki yöntem gösterilmiştir: **uvx** (önerilen — kurulum/k
         "run", "-i", "--rm",
         "-v", "fon_mcp_data:/data",
         "-e", "FON_MCP_RISK_FREE_RATE=0.40",
-        "ghcr.io/your-org/fon-mcp"
+        "ghcr.io/semudu/fon-mcp"
       ]
     }
   }
@@ -241,7 +248,7 @@ Her istemci için iki yöntem gösterilmiştir: **uvx** (önerilen — kurulum/k
       "args": [
         "run", "-i", "--rm",
         "-v", "fon_mcp_data:/data",
-        "ghcr.io/your-org/fon-mcp"
+        "ghcr.io/semudu/fon-mcp"
       ]
     }
   }
@@ -282,7 +289,7 @@ Her istemci için iki yöntem gösterilmiştir: **uvx** (önerilen — kurulum/k
       "args": [
         "run", "-i", "--rm",
         "-v", "fon_mcp_data:/data",
-        "ghcr.io/your-org/fon-mcp"
+        "ghcr.io/semudu/fon-mcp"
       ]
     }
   }
@@ -321,7 +328,7 @@ Her istemci için iki yöntem gösterilmiştir: **uvx** (önerilen — kurulum/k
         "args": [
           "run", "-i", "--rm",
           "-v", "fon_mcp_data:/data",
-          "ghcr.io/your-org/fon-mcp"
+          "ghcr.io/semudu/fon-mcp"
         ]
       }
     }
@@ -358,7 +365,7 @@ Her istemci için iki yöntem gösterilmiştir: **uvx** (önerilen — kurulum/k
       "args": [
         "run", "-i", "--rm",
         "-v", "fon_mcp_data:/data",
-        "ghcr.io/your-org/fon-mcp"
+        "ghcr.io/semudu/fon-mcp"
       ]
     }
   }
@@ -396,6 +403,14 @@ Son 30 günde en çok yatırımcı kazanan 10 fon hangisi?
 TI2 ile GOLD fonlarının fiyat korelasyonu nedir?
 
 AFA fonunun son açıkladığı performans sunum raporunun içeriğini özetle.
+
+AFT fonunun son iki haftalık/aylık KAP portföy dağılım raporunu (report_index=0 ve 1) karşılaştır.
+
+AK3 portföy dağılım raporunda "Yönetim Ücreti" geçen sayfaları search_document ile bul.
+
+AFT fonunu YAY fonuna göre son 1 yılda Beta, Alpha ve capture oranlarıyla kıyasla.
+
+{"AFT": 40, "IPB": 35, "ALT": 25} portföyünün çeşitlendirme oranını ve fon bazlı risk katkısını analiz et.
 ```
 
 ---

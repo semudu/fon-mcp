@@ -15,20 +15,31 @@ from fon_mcp._settings import Settings
 
 
 class MockMCP:
-    """Captures @mcp.tool() decorated functions without starting an MCP server."""
+    """Captures @mcp.tool(), @mcp.prompt(), and @mcp.resource() decorated functions."""
 
     def __init__(self):
         self.tools: dict = {}
+        self.annotations: dict = {}
+        self.resources: dict = {}
 
-    def tool(self):
+    def tool(self, *args, **kwargs):
         def decorator(fn):
-            self.tools[fn.__name__] = fn
+            name = kwargs.get("name") or fn.__name__
+            self.tools[name] = fn
+            self.annotations[name] = kwargs.get("annotations")
             return fn
 
         return decorator
 
-    def prompt(self):
+    def prompt(self, *args, **kwargs):
         def decorator(fn):
+            return fn
+
+        return decorator
+
+    def resource(self, uri: str, *args, **kwargs):
+        def decorator(fn):
+            self.resources[uri] = fn
             return fn
 
         return decorator
@@ -68,6 +79,7 @@ def test_settings(tmp_path, monkeypatch):
         cache_ttl_fund_list=3600,
         cache_ttl_disclosure=3600,
         cache_ttl_disclosure_detail=3600,
+        cache_ttl_document=3600,
         cache_ttl_allocation=3600,
         cache_ttl_metrics=3600,
     )

@@ -37,27 +37,13 @@ def _find_config_file() -> str | None:
     return None
 
 
-class CacheTTL(BaseSettings):
-    """Cache TTL values in seconds — all individually overridable."""
-
-    snapshot: int = 3_600  # 1 hour
-    price: int = 86_400  # 1 day
-    allocation: int = 86_400  # 1 day
-    fund_list: int = 604_800  # 7 days
-    disclosure: int = 3_600  # 1 hour
-    disclosure_detail: int = 2_592_000  # 30 days
-    metrics: int = 86_400  # 1 day
-
-    model_config = SettingsConfigDict(env_prefix="FON_MCP_CACHE_TTL_")
-
-
 class Settings(BaseSettings):
     # --- paths ---
     db_file: str = "~/.fon-mcp/cache.duckdb"
     attachments_dir: str = "~/.fon-mcp/attachments"
 
     # --- github version check ---
-    github_repo: str = ""  # örn. "your-org/fon-mcp"; boş bırakılırsa kontrol yapılmaz
+    github_repo: str = ""  # örn. "semudu/fon-mcp"; boş bırakılırsa kontrol yapılmaz
 
     # --- markitdown ---
     convert_on_download: bool = True  # auto-convert attachments to markdown
@@ -65,14 +51,15 @@ class Settings(BaseSettings):
     # --- analytics ---
     risk_free_rate: float = 0.40  # annual, TCMB policy rate default
 
-    # --- cache TTL (nested, also overridable flat via env) ---
-    cache_ttl_snapshot: int = 3_600
-    cache_ttl_price: int = 86_400
-    cache_ttl_allocation: int = 86_400
-    cache_ttl_fund_list: int = 604_800
-    cache_ttl_disclosure: int = 3_600
-    cache_ttl_disclosure_detail: int = 2_592_000
-    cache_ttl_metrics: int = 86_400
+    # --- cache TTL (saniye) ---
+    cache_ttl_snapshot: int = 900  # 15 dakika
+    cache_ttl_price: int = 86_400  # 1 gün
+    cache_ttl_allocation: int = 86_400  # 1 gün
+    cache_ttl_fund_list: int = 604_800  # 7 gün
+    cache_ttl_disclosure: int = 3_600  # 1 saat
+    cache_ttl_disclosure_detail: int = 2_592_000  # 30 gün
+    cache_ttl_document: int = 2_592_000  # 30 gün (indirilen KAP ekleri Markdown cache)
+    cache_ttl_metrics: int = 86_400  # 1 gün
 
     model_config = SettingsConfigDict(
         env_prefix="FON_MCP_",

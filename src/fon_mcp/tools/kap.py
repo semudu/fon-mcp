@@ -1,8 +1,9 @@
-"""KAP MCP tools — 7 tools wrapping kap-client with DuckDB cache and markitdown."""
+"""KAP MCP tools — 9 tools wrapping kap-client with DuckDB cache and page-indexed extraction."""
 
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import logging
 import os
@@ -13,12 +14,19 @@ from pathlib import Path
 import httpx
 from kap_client import FundGroup, FundSubject, Kap
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 from fon_mcp import _db as db
+from fon_mcp import _documents as docs
 from fon_mcp import warmup as _warmup_mod
 from fon_mcp._settings import get as settings
 
 logger = logging.getLogger(__name__)
+
+_READ_ONLY = ToolAnnotations(readOnlyHint=True, idempotentHint=True, openWorldHint=True)
+_WRITE_LOCAL = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True
+)
 
 # KAP subject OID → human-readable label (subset of most useful)
 SUBJECT_LABELS: dict[str, str] = {
@@ -152,46 +160,66 @@ DOC_TYPE_ALIASES = SUBJECT_ALIASES
 _MAX_MD_CHARS = 200_000  # yanıta eklenecek varsayılan maksimum karakter
 
 
-def _file_to_markdown(path: str, full_text: bool = False) -> tuple[str, int]:
-    """Dosyayı Markdown metne çevirir.
-
-    PDF → PyMuPDF (hızlı C extension, saniyeler içinde).
-    DOCX/XLSX/diğer → markitdown (60s timeout).
+def _safe_attachment_path(attachments_dir: Path, url: str, filename: str = "") -> tuple[str, Path]:
+    """Ek dosya adını path traversal ve çakışmalara karşı temizler.
 
     Returns:
-        (text, total_chars) tuple.
-        full_text=False ise text _MAX_MD_CHARS'da kırpılır, total_chars ham uzunluğu gösterir.
+        (clean_display_name, unique_disk_path)
     """
-    p = Path(path)
-    logger.info("Belge dönüştürülüyor: %s (%.1f KB)", p.name, p.stat().st_size / 1024)
+    raw_source = (filename or url.split("/")[-1] or "attachment.bin").replace("\\", "/")
+    raw_name = raw_source.split("/")[-1]
+    clean_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_name).lstrip(".").strip()
+    if not clean_name:
+        clean_name = "attachment.bin"
+    url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()[:10]
+    return clean_name, attachments_dir / f"{url_hash}_{clean_name}"
 
-    if p.suffix.lower() == ".pdf":
-        import fitz  # PyMuPDF
 
-        doc = fitz.open(str(p))
-        parts: list[str] = []
-        for page in doc:
-            parts.append(page.get_text())
-        doc.close()
-        text = "\n".join(parts)
-    else:
-        # DOCX / XLSX / diğer — markitdown ayrı thread'de, 60s timeout
-        with concurrent.futures.ThreadPoolExecutor(max_workers=None) as ex:
-            future = ex.submit(
-                lambda: __import__("markitdown").MarkItDown().convert(str(p)).text_content
-            )
-            try:
-                text = future.result(timeout=60)
-            except concurrent.futures.TimeoutError:
-                future.cancel()
-                raise TimeoutError(f"Dönüşüm 60s içinde tamamlanamadı: {p.name}")
-
-    total_chars = len(text)
-    if not full_text and total_chars > _MAX_MD_CHARS:
-        text = text[:_MAX_MD_CHARS]
-
-    logger.info("Dönüşüm tamam: %s → %d / %d karakter", p.name, len(text), total_chars)
+def _file_to_markdown(path: str, full_text: bool = False) -> tuple[str, int]:
+    """Geriye uyumluluk wrapper'ı: `_documents.extract_document` çıktısını döndürür."""
+    extracted = docs.extract_document(path)
+    text = extracted["content"]
+    total_chars = extracted["total_chars"]
+    if not full_text and total_chars > docs.DEFAULT_MAX_CHARS:
+        text = text[: docs.DEFAULT_MAX_CHARS]
     return text, total_chars
+
+
+def _ensure_document_cached(url: str, cfg, filename: str = "") -> tuple[dict, str]:
+    """Belgeyi `document_cache`'den getirir; yoksa indirip sayfa/outline ile indeksler.
+
+    Returns:
+        (doc_dict, source)  source ∈ {"cache", "api"}
+    """
+    cached = db.document_cache_get(url, cfg.cache_ttl_document, min_version=docs.EXTRACTOR_VERSION)
+    if cached is not None:
+        if filename:
+            cached = {**cached, "filename": filename}
+        return cached, "cache"
+
+    attachments_dir = Path(cfg.attachments_dir)
+    attachments_dir.mkdir(parents=True, exist_ok=True)
+    safe_name, save_path = _safe_attachment_path(attachments_dir, url, filename)
+
+    with httpx.Client(timeout=60, follow_redirects=True) as client:
+        resp = client.get(url, headers={"Referer": "https://www.kap.org.tr/"})
+        resp.raise_for_status()
+        save_path.write_bytes(resp.content)
+
+    extracted = docs.extract_document(str(save_path))
+    db.document_cache_set(
+        url,
+        safe_name,
+        extracted["content"],
+        extracted["total_chars"],
+        pages=extracted["pages"],
+        outline=extracted["outline"],
+        extractor_version=extracted["extractor_version"],
+    )
+    return {
+        "filename": safe_name,
+        **extracted,
+    }, "api"
 
 
 def _resolve_subject(subject: str) -> str | None:
@@ -214,7 +242,7 @@ def _resolve_subject(subject: str) -> str | None:
 def register(mcp: FastMCP) -> None:
     cfg = settings()
 
-    @mcp.tool()
+    @mcp.tool(annotations=_READ_ONLY)
     def list_kap_funds(fund_group: str, include_liquidated: bool = False) -> dict:
         """KAP'ta kayıtlı fonları grup koduna göre listeler.
 
@@ -254,7 +282,7 @@ def register(mcp: FastMCP) -> None:
         db.cache_set("fund_list_cache", "cache_key", cache_key, result)
         return {"fund_group": group_str, "funds": result, "count": len(result), "source": "api"}
 
-    @mcp.tool()
+    @mcp.tool(annotations=_READ_ONLY)
     def get_fund_disclosures(
         fund_code: str,
         start_date: str,
@@ -394,7 +422,7 @@ def register(mcp: FastMCP) -> None:
 
         return {"disclosures": result, "count": len(result), "source": "api"}
 
-    @mcp.tool()
+    @mcp.tool(annotations=_READ_ONLY)
     def search_disclosures(
         query: str,
         fund_code: str | None = None,
@@ -420,7 +448,7 @@ def register(mcp: FastMCP) -> None:
         results = db.fts_search(query, fund_code, start_date, end_date, limit)
         return {"results": results, "count": len(results), "query": query}
 
-    @mcp.tool()
+    @mcp.tool(annotations=_READ_ONLY)
     def get_disclosure_detail(url: str) -> dict:
         """Bir KAP bildiriminin tam içeriğini getirir (HTML parse edilmiş metin olarak).
 
@@ -447,7 +475,7 @@ def register(mcp: FastMCP) -> None:
         db.cache_set("disclosure_detail_cache", "url", url, content)
         return {"url": url, "content": content, "source": "api"}
 
-    @mcp.tool()
+    @mcp.tool(annotations=_READ_ONLY)
     def get_disclosure_attachments(disclosure_index: int) -> dict:
         """Bir KAP bildirimine ait dosya eklerinin listesini döndürür.
 
@@ -463,107 +491,205 @@ def register(mcp: FastMCP) -> None:
         result = [{"filename": att.filename, "url": att.url} for att in attachments]
         return {"index": disclosure_index, "attachments": result, "count": len(result)}
 
-    @mcp.tool()
+    @mcp.tool(annotations=_WRITE_LOCAL)
     def download_attachment(
         url: str,
         filename: str = "",
-        as_markdown: bool = True,
+        as_markdown: bool | None = None,
         full_text: bool = False,
+        max_chars: int | None = None,
     ) -> dict:
-        """Bir KAP bildirim ekini indirir ve opsiyonel olarak Markdown formatına çevirir.
+        """Bir KAP bildirim ekini indirir ve tablo-korumalı sayfa bazlı metne çevirir.
 
-        PDF, DOCX, XLSX ve diğer desteklenen formatlar otomatik olarak Markdown'a dönüştürülür.
-        Bu sayede LLM doğrudan dosya içeriğini okuyabilir.
+        PDF dosyalarında sütunlar ` | ` ayırıcıyla hizalanır, bölüm başlıkları (`outline`)
+        çıkarılır ve sonuç `document_cache`'de saklanır. Büyük belgelerde ilk
+        `max_chars` (varsayılan 40.000) karakterlik tam sayfalar döndürülür; devamı için
+        `read_document_pages` veya `search_document` kullanın.
 
         Args:
             url: Dosyanın indirme URL'si (get_disclosure_attachments'dan gelen `url` alanı).
             filename: Dosya adı (opsiyonel). Belirtilmezse URL'den türetilir.
-            as_markdown: True ise içerik Markdown formatında döndürülür (default True).
-                False ise dosya diske kaydedilir ve yol döndürülür.
-            full_text: True ise 200.000 karakter sınırı uygulanmaz, tam içerik döndürülür.
-                İçerik çok büyükse önce False ile çağırın; uyarı gelirse True ile tekrar çağırın.
+            as_markdown: True ise metin döndürülür; False ise yalnızca diske kaydedilir.
+                Belirtilmezse `convert_on_download` ayarı kullanılır (varsayılan True).
+            full_text: True ise karakter sınırı uygulanmaz, tüm sayfalar döndürülür.
+            max_chars: Varsayılan 40.000 karakter. `full_text=True` ise yok sayılır.
 
         Returns:
-            as_markdown=True ise: {filename, source_url, markdown_content}
-            as_markdown=False ise: {filename, source_url, saved_path}
+            as_markdown=True ise: {filename, source_url, markdown_content, page_count, pages_returned, outline, source, content_source}
+            as_markdown=False ise: {filename, source_url, saved_path, source}
         """
+        use_markdown = cfg.convert_on_download if as_markdown is None else as_markdown
+        budget = max_chars if max_chars is not None else docs.DEFAULT_MAX_CHARS
+
+        if use_markdown:
+            try:
+                doc, source = _ensure_document_cached(url, cfg, filename)
+            except Exception as e:
+                logger.warning("Belge indirme/dönüşüm hatası (%s): %s", filename or url, e)
+                return {
+                    "filename": filename or url.split("/")[-1] or "attachment.bin",
+                    "source_url": url,
+                    "error": f"Dönüşüm hatası: {e}",
+                }
+
+            pages = doc["pages"]
+            if full_text:
+                text = doc["content"]
+                start_pg, end_pg, truncated = 1, doc["page_count"], False
+            else:
+                text, start_pg, end_pg, truncated = docs.slice_pages_by_budget(pages, budget)
+
+            result: dict = {
+                "filename": doc["filename"],
+                "source_url": url,
+                "markdown_content": text,
+                "page_count": doc["page_count"],
+                "pages_returned": f"{start_pg}-{end_pg}" if doc["page_count"] else "0",
+                "outline": doc["outline"],
+                "source": source,
+                "content_source": "external_kap_document",
+            }
+            if truncated:
+                result["content_truncated"] = True
+                result["total_chars"] = doc["total_chars"]
+                result["truncation_warning"] = (
+                    f"Belge {doc['page_count']} sayfa ({doc['total_chars']:,} kar.); "
+                    f"ilk {start_pg}-{end_pg}. sayfalar döndürüldü. "
+                    f"Devamı için read_document_pages(url, start_page={end_pg + 1}) "
+                    f"veya search_document(url, query=...) kullanın."
+                )
+            return result
+
         attachments_dir = Path(cfg.attachments_dir)
         attachments_dir.mkdir(parents=True, exist_ok=True)
-
-        safe_name = filename or url.split("/")[-1] or "attachment.bin"
-        save_path = attachments_dir / safe_name
+        safe_name, save_path = _safe_attachment_path(attachments_dir, url, filename)
 
         with httpx.Client(timeout=60, follow_redirects=True) as client:
             resp = client.get(url, headers={"Referer": "https://www.kap.org.tr/"})
             resp.raise_for_status()
             save_path.write_bytes(resp.content)
 
-        if as_markdown:
-            try:
-                markdown_text, total_chars = _file_to_markdown(str(save_path), full_text=full_text)
-                result: dict = {
-                    "filename": safe_name,
-                    "source_url": url,
-                    "markdown_content": markdown_text,
-                }
-                if not full_text and total_chars > _MAX_MD_CHARS:
-                    result["content_truncated"] = True
-                    result["total_chars"] = total_chars
-                    result["truncation_warning"] = (
-                        f"İçerik {total_chars:,} karakter olduğundan ilk {_MAX_MD_CHARS:,} "
-                        f"karakteri döndürüldü. Tam içerik için full_text=True ile tekrar çağırın."
-                    )
-                return result
-            except Exception as e:
-                logger.warning("Dönüşüm hatası (%s): %s", safe_name, e)
-                return {
-                    "filename": safe_name,
-                    "source_url": url,
-                    "saved_path": str(save_path),
-                    "error": f"Dönüşüm hatası: {e}",
-                }
+        return {
+            "filename": safe_name,
+            "source_url": url,
+            "saved_path": str(save_path),
+            "source": "api",
+        }
 
-        return {"filename": safe_name, "source_url": url, "saved_path": str(save_path)}
+    @mcp.tool(annotations=_READ_ONLY)
+    def read_document_pages(
+        url: str,
+        start_page: int = 1,
+        end_page: int | None = None,
+        filename: str = "",
+    ) -> dict:
+        """İndirilmiş (veya URL'den indirilecek) KAP belgesinin belirli sayfa aralığını okur.
 
-    @mcp.tool()
+        Büyük PDF belgelerinde (60–800+ sayfa) tüm metni yüklemeden `outline` üzerinden
+        ilgili sayfaları seçerek okumak için kullanılır. Tek çağrıda en fazla 20 sayfa döner.
+
+        Args:
+            url: Dosyanın KAP indirme URL'si (`get_fund_document` çıktısındaki `source_urls`).
+            start_page: Başlangıç sayfa numarası (1-indexed).
+            end_page: Bitiş sayfa numarası (dahil). Verilmezse 5 sayfa döndürülür.
+            filename: Opsiyonel dosya adı (yalnızca cache miss durumunda kullanılır).
+
+        Returns:
+            {source_url, filename, page_count, start_page, end_page, has_more_pages, outline, content, source, content_source}
+        """
+        doc, source = _ensure_document_cached(url, cfg, filename)
+        content, actual_start, actual_end = docs.slice_page_range(
+            doc["pages"], start_page=start_page, end_page=end_page
+        )
+        return {
+            "source_url": url,
+            "filename": doc["filename"],
+            "page_count": doc["page_count"],
+            "start_page": actual_start,
+            "end_page": actual_end,
+            "has_more_pages": actual_end < doc["page_count"],
+            "outline": doc["outline"],
+            "content": content,
+            "source": source,
+            "content_source": "external_kap_document",
+        }
+
+    @mcp.tool(annotations=_READ_ONLY)
+    def search_document(
+        url: str,
+        query: str,
+        context_lines: int = 2,
+        max_matches: int = 20,
+        filename: str = "",
+    ) -> dict:
+        """Bir KAP belgesi içinde Türkçe büyük/küçük harf duyarsız arama yapar.
+
+        Büyük portföy raporlarında belirli bir hisse kodu (örn. "NVDA", "THYAO"),
+        ISIN veya gider kalemi (örn. "Yönetim Ücreti") geçen satırları bağlamıyla döndürür.
+
+        Args:
+            url: Dosyanın KAP indirme URL'si (`get_fund_document` çıktısındaki `source_urls`).
+            query: Aranacak metin (Türkçe büyük/küçük harf duyarsız).
+            context_lines: Her eşleşmenin üstünden ve altından alınacak satır sayısı (0–5, varsayılan 2).
+            max_matches: Döndürülecek maksimum eşleşme sayısı (1–50, varsayılan 20).
+            filename: Opsiyonel dosya adı (yalnızca cache miss durumunda kullanılır).
+
+        Returns:
+            {source_url, filename, query, page_count, total_matches, matches, source, content_source}
+        """
+        doc, source = _ensure_document_cached(url, cfg, filename)
+        res = docs.search_pages(
+            doc["pages"], query, context_lines=context_lines, max_matches=max_matches
+        )
+        return {
+            "source_url": url,
+            "filename": doc["filename"],
+            "query": query,
+            "page_count": doc["page_count"],
+            "total_matches": res["total_matches"],
+            "matches": res["matches"],
+            "source": source,
+            "content_source": "external_kap_document",
+        }
+
+    @mcp.tool(annotations=_READ_ONLY)
     def get_fund_document(
         fund_code: str,
         document_type: str,
         fund_group: str | None = None,
         days_back: int | None = None,
         full_text: bool = False,
+        report_index: int = 0,
+        max_chars: int | None = None,
     ) -> dict:
-        """Bir fonun belirli türdeki en son KAP belgesini bulup Markdown olarak döndürür.
+        """Bir fonun belirli türdeki KAP belgesini bulup tablo-korumalı metin olarak döndürür.
 
-        Portföy raporu, izahname, yatırımcı bilgi formu, performans raporu gibi sık
-        kullanılan belgeler için birden fazla araç çağırma gerekmeden tek seferde tam
-        içeriğe ulaşmayı sağlar.
-
-        Kullanım senaryoları:
-        - "X fonunun son portföy dağılım raporu nedir?" → document_type="portföy"
-        - "X fonunun izahnamesini getir" → document_type="izahname"
-        - "Yatırımcı bilgi formunu göster" → document_type="yatırımcı bilgi formu"
-        - "Son performans sunum raporunu özetle" → document_type="performans"
+        Haftalık veya aylık rapor açıklayan fonlarda `report_index` ile önceki dönem
+        raporlarına erişip karşılaştırma yapabilirsiniz (`0`=en son, `1`=bir önceki, ...).
+        Büyük raporlarda ilk `max_chars` (varsayılan 40.000) karakterlik tam sayfalar ve
+        `outline` (içindekiler) döner; devamı için `read_document_pages` veya
+        `search_document` kullanın.
 
         Args:
             fund_code: Fon kodu (örn. "THF", "AFA", "AAK"). Büyük/küçük harf duyarsız.
             document_type: Belge türü. Kabul edilen değerler:
-                "portföy" / "portfolio" / "KESINLESEN_PORTFOY_BILGILERI"
+                "portföy" / "portfolio" / "PORTFOY_DAGILIM_RAPORU"
+                "kesinleşen portföy" / "KESINLESEN_PORTFOY_BILGILERI"
                 "izahname" / "IZAHNAME"
                 "yatırımcı bilgi formu" / "kid" / "FON_SUREKLI_BILGILENDIRME_FORMU"
                 "performans" / "PERFORMANS_SUNUM_RAPORU"
                 "finansal" / "FINANSAL_RAPOR"
                 "gider" / "FON_GIDER_BILGILERI"
             fund_group: Opsiyonel fon grubu (BYF, YF, EYF vb.) — sorguyu hızlandırır.
-            days_back: Kaç gün geriye bakılacağı. Verilmezse otomatik olarak 60 → 180 → 365
-                gün sırasıyla genişletilir; raporlar aylık yayınlandığından çoğu durumda
-                60 gün yeterlidir.
-            full_text: True ise 200.000 karakter sınırı uygulanmaz, tam içerik döndürülür.
-                İçerik çok büyükse önce False ile çağırın; uyarı gelirse True ile tekrar çağırın.
+            days_back: Kaç gün geriye bakılacağı. Verilmezse otomatik 60 → 180 → 365 gün.
+            full_text: True ise karakter sınırı uygulanmaz, tüm sayfalar döndürülür.
+            report_index: 0 = en son rapor, 1 = bir önceki rapor, 2 = iki önceki rapor.
+            max_chars: Varsayılan 40.000 karakter. `full_text=True` ise yok sayılır.
 
         Returns:
-            {fund_code, document_type, disclosure_date, disclosure_url, filename, markdown_content}
-            veya hata durumunda {error, fund_code, document_type, searched_days}
+            {fund_code, document_type, report_index, available_reports, disclosure_date,
+             disclosure_url, source_urls, filenames, page_count, pages_returned, outline,
+             markdown_content, content_source}
         """
         code = fund_code.strip().upper()
         subject_enum_name = _resolve_subject(document_type)
@@ -689,7 +815,37 @@ def register(mcp: FastMCP) -> None:
                 "searched_days": actual_days,
             }
 
-        latest = with_attachment[0]
+        if report_index < 0 or report_index >= len(with_attachment):
+            return {
+                "error": (
+                    f"report_index={report_index} geçersiz. Son {actual_days} günde "
+                    f"'{subject_enum_name}' türünde {len(with_attachment)} ekli bildirim bulundu "
+                    f"(geçerli aralık: 0..{len(with_attachment) - 1})."
+                ),
+                "fund_code": code,
+                "document_type": subject_enum_name,
+                "searched_days": actual_days,
+                "available_reports": [
+                    {
+                        "report_index": i,
+                        "disclosure_date": d.publish_datetime.isoformat(),
+                        "disclosure_index": d.index,
+                        "url": d.url,
+                    }
+                    for i, d in enumerate(with_attachment[:5])
+                ],
+            }
+
+        available_reports = [
+            {
+                "report_index": i,
+                "disclosure_date": d.publish_datetime.isoformat(),
+                "disclosure_index": d.index,
+                "url": d.url,
+            }
+            for i, d in enumerate(with_attachment[:5])
+        ]
+        latest = with_attachment[report_index]
 
         with Kap() as kap:
             attachments = kap.fetch_attachments(latest.index)
@@ -706,61 +862,105 @@ def register(mcp: FastMCP) -> None:
             a for a in attachments if re.search(r"\.(pdf|docx|xlsx)$", a.filename, re.IGNORECASE)
         ] or attachments
 
-        attachments_dir = Path(cfg.attachments_dir)
-        attachments_dir.mkdir(parents=True, exist_ok=True)
-
+        budget = max_chars if max_chars is not None else docs.DEFAULT_MAX_CHARS
         sections: list[str] = []
         filenames: list[str] = []
         truncated_files: list[dict] = []
+        outline_items: list[dict] = []
+        total_pages = 0
+        pages_returned_parts: list[str] = []
 
-        def _download_and_convert(att) -> tuple[str, str, str | None]:
-            """(safe_name, section_text, error_or_None) döndürür."""
-            sname = att.filename or att.url.split("/")[-1] or "attachment.bin"
-            spath = attachments_dir / sname
+        def _download_and_convert(att) -> tuple[str, str, dict | None, dict | None]:
+            """(safe_name, section_text, doc_meta_or_None, truncated_info) döndürür."""
             try:
-                with httpx.Client(timeout=60, follow_redirects=True) as c:
-                    r = c.get(att.url, headers={"Referer": "https://www.kap.org.tr/"})
-                    r.raise_for_status()
-                    spath.write_bytes(r.content)
+                doc, _source = _ensure_document_cached(att.url, cfg, att.filename)
             except Exception as e:
-                logger.warning("Ek indirilemedi (%s): %s", sname, e)
-                return sname, f"### {sname}\n[İndirme hatası: {e}]", str(e)
-            try:
-                md_text, total_chars = _file_to_markdown(str(spath), full_text=full_text)
-                if not full_text and total_chars > _MAX_MD_CHARS:
-                    truncated_files.append({"filename": sname, "total_chars": total_chars})
-                return sname, f"### {sname}\n{md_text}", None
-            except Exception as e:
-                logger.warning("Dönüşüm hatası (%s): %s", sname, e)
-                return sname, f"### {sname}\n[Dönüştürme hatası: {e}]", str(e)
+                sname = Path((att.filename or att.url.split("/")[-1]).replace("\\", "/")).name
+                logger.warning("Ek indirilemedi/dönüştürülemedi (%s): %s", sname, e)
+                return sname, f"### {sname}\n[Dönüştürme hatası: {e}]", None, None
+
+            sname = doc["filename"]
+            pages = doc["pages"]
+            if full_text:
+                md_text = doc["content"]
+                sp, ep, is_trunc = 1, doc["page_count"], False
+            else:
+                md_text, sp, ep, is_trunc = docs.slice_pages_by_budget(pages, budget)
+
+            trunc = (
+                {
+                    "filename": sname,
+                    "source_url": att.url,
+                    "page_count": doc["page_count"],
+                    "pages_returned": f"{sp}-{ep}",
+                    "next_start_page": ep + 1,
+                    "total_chars": doc["total_chars"],
+                }
+                if is_trunc
+                else None
+            )
+            meta = {
+                "page_count": doc["page_count"],
+                "pages_returned": f"{sp}-{ep}" if doc["page_count"] else "0",
+                "outline": doc["outline"],
+            }
+            return sname, f"### {sname}\n{md_text}", meta, trunc
 
         workers = min(len(convertible), (os.cpu_count() or 4) * 2)
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [pool.submit(_download_and_convert, att) for att in convertible]
             for fut in concurrent.futures.as_completed(futures):
-                sname, section, _ = fut.result()
+                sname, section, meta, trunc = fut.result()
                 sections.append(section)
                 filenames.append(sname)
+                if meta is not None:
+                    total_pages += meta["page_count"]
+                    pages_returned_parts.append(f"{sname}:{meta['pages_returned']}")
+                    for item in meta["outline"]:
+                        if len(outline_items) < 60:
+                            outline_items.append(
+                                {
+                                    "filename": sname,
+                                    "page": item["page"],
+                                    "heading": item["heading"],
+                                }
+                            )
+                if trunc is not None:
+                    truncated_files.append(trunc)
 
         markdown_content = "\n\n---\n\n".join(sections)
 
         response: dict = {
             "fund_code": code,
             "document_type": subject_enum_name,
+            "report_index": report_index,
+            "available_reports": available_reports,
             "disclosure_date": latest.publish_datetime.isoformat(),
             "disclosure_url": latest.url,
             "source_urls": [att.url for att in convertible],
             "filenames": filenames,
             "attachment_count": len(filenames),
+            "page_count": total_pages,
+            "pages_returned": pages_returned_parts[0].split(":", 1)[1]
+            if len(pages_returned_parts) == 1
+            else ", ".join(pages_returned_parts),
+            "outline": outline_items,
+            "content_source": "external_kap_document",
             "markdown_content": markdown_content,
         }
         if truncated_files:
             response["content_truncated"] = True
             response["truncated_files"] = truncated_files
+            first = truncated_files[0]
             response["truncation_warning"] = (
-                f"{len(truncated_files)} dosya {_MAX_MD_CHARS:,} karakterde kesildi: "
-                + ", ".join(f"{t['filename']} ({t['total_chars']:,} kar.)" for t in truncated_files)
-                + " — Tam içerik için full_text=True ile tekrar çağırın."
+                f"{len(truncated_files)} dosya sayfa bütçesinde kesildi: "
+                + ", ".join(
+                    f"{t['filename']} ({t['pages_returned']}/{t['page_count']} sayfa, {t['total_chars']:,} kar.)"
+                    for t in truncated_files
+                )
+                + f" — Devamı için read_document_pages(url='{first['source_url']}', "
+                f"start_page={first['next_start_page']}) veya search_document(url='{first['source_url']}', "
+                f"query=...) kullanın."
             )
         return response
 
@@ -781,18 +981,17 @@ def _fetch_disclosures_chunked(
     fund_group: str,
     subject_oids: list[str] | None = None,
 ) -> list:
-    """KAP API'sinin 90-gün sınırını aşmamak için tarih aralığını chunk'lara böler.
+    """KAP API'sinin aynı takvim yılı ve 90-gün sınırlarını aşmamak için aralığı böler.
 
-    Toplam aralık 90 günden kısa ise tek çağrı yapar.
-    Uzunsa, 90-günlük parçalar hâlinde çağırır ve sonuçları birleştirir.
+    Önce takvim yılı sınırından böler (yıl geçişinde KAP HTTP 500 döndürür),
+    ardından her yıl içi aralığı en fazla 90 günlük parçalara ayırır.
     """
     from datetime import date as _date
 
     start_dt = _date.fromisoformat(start_date)
     end_dt = _date.fromisoformat(end_date)
-    total_days = (end_dt - start_dt).days
 
-    if total_days <= _KAP_MAX_CHUNK_DAYS:
+    if start_dt.year == end_dt.year and (end_dt - start_dt).days <= _KAP_MAX_CHUNK_DAYS:
         return kap.fetch_fund_disclosures(
             start_date=start_date,
             end_date=end_date,
@@ -801,24 +1000,27 @@ def _fetch_disclosures_chunked(
             subject_oids=subject_oids,
         )
 
-    # Chunk'lara böl
     seen: set[int] = set()
     results: list = []
-    chunk_end = end_dt
-    while chunk_end > start_dt:
-        chunk_start = max(start_dt, chunk_end - timedelta(days=_KAP_MAX_CHUNK_DAYS))
-        batch = kap.fetch_fund_disclosures(
-            start_date=chunk_start.isoformat(),
-            end_date=chunk_end.isoformat(),
-            fund_code=fund_code,
-            fund_group=fund_group,
-            subject_oids=subject_oids,
-        )
-        for d in batch:
-            if d.index not in seen:
-                seen.add(d.index)
-                results.append(d)
-        chunk_end = chunk_start - timedelta(days=1)
+
+    for year in range(start_dt.year, end_dt.year + 1):
+        y_start = max(start_dt, _date(year, 1, 1))
+        y_end = min(end_dt, _date(year, 12, 31))
+        chunk_start = y_start
+        while chunk_start <= y_end:
+            chunk_end = min(y_end, chunk_start + timedelta(days=_KAP_MAX_CHUNK_DAYS))
+            batch = kap.fetch_fund_disclosures(
+                start_date=chunk_start.isoformat(),
+                end_date=chunk_end.isoformat(),
+                fund_code=fund_code,
+                fund_group=fund_group,
+                subject_oids=subject_oids,
+            )
+            for d in batch:
+                if d.index not in seen:
+                    seen.add(d.index)
+                    results.append(d)
+            chunk_start = chunk_end + timedelta(days=1)
 
     results.sort(key=lambda d: d.publish_datetime, reverse=True)
     return results
