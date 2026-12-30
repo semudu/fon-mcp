@@ -890,9 +890,14 @@ def document_cache_get(url: str, ttl_seconds: int, *, min_version: int = 1) -> d
         return None
     pages = json.loads(pages_json) if pages_json else [content]
     outline = json.loads(outline_json) if outline_json else []
+    full_content = (
+        content
+        if content
+        else "\n\n".join(f"<!-- Sayfa {i} -->\n{p}" for i, p in enumerate(pages, 1))
+    )
     return {
         "filename": filename,
-        "content": content,
+        "content": full_content,
         "total_chars": total_chars,
         "pages": pages,
         "outline": outline,
@@ -917,6 +922,8 @@ def document_cache_set(
     pages_json = json.dumps(eff_pages, ensure_ascii=False)
     outline_json = json.dumps(eff_outline, ensure_ascii=False)
     page_count = len(eff_pages)
+    # Avoid storing identical text twice in DuckDB (pages_json is canonical; content is stitched on read)
+    stored_content = "" if pages is not None and len(eff_pages) > 0 else content
     with _lock:
         con = get()
         con.execute(
@@ -939,7 +946,7 @@ def document_cache_set(
             [
                 url,
                 filename,
-                content,
+                stored_content,
                 total_chars,
                 pages_json,
                 outline_json,

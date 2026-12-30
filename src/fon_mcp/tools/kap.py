@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -202,9 +203,7 @@ def _ensure_document_cached(url: str, cfg, filename: str = "") -> tuple[dict, st
             cached = {**cached, "filename": filename}
         return cached, "cache"
 
-    attachments_dir = Path(cfg.attachments_dir)
-    attachments_dir.mkdir(parents=True, exist_ok=True)
-    safe_name, save_path = _safe_attachment_path(attachments_dir, url, filename)
+    safe_name, _unused_path = _safe_attachment_path(Path(cfg.attachments_dir), url, filename)
 
     def _download_and_extract() -> dict:
         recheck = db.document_cache_get(
@@ -220,9 +219,13 @@ def _ensure_document_cached(url: str, cfg, filename: str = "") -> tuple[dict, st
             client_cls=Kap,
             timeout=60.0,
         )
-        save_path.write_bytes(raw_bytes)
+        # Extract via short-lived temp file so raw multi-MB PDFs are never accumulated on disk;
+        # table-aligned extracted pages & outline live compressed inside DuckDB document_cache.
+        with tempfile.TemporaryDirectory(prefix="fon_doc_") as tmpdir:
+            tmp_path = Path(tmpdir) / safe_name
+            tmp_path.write_bytes(raw_bytes)
+            extracted = docs.extract_document(str(tmp_path))
 
-        extracted = docs.extract_document(str(save_path))
         db.document_cache_set(
             url,
             safe_name,
