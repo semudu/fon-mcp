@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import date, timedelta
 from typing import Any
 
@@ -14,6 +15,7 @@ from tefas_client.exceptions import EmptyResponseError
 
 from fon_mcp import _db as db
 from fon_mcp._engine import get_engine
+from fon_mcp._price_view import shape_price_result
 from fon_mcp._settings import get as settings
 from fon_mcp._tefas_utils import fetch_with_fallback, to_business_day
 
@@ -192,6 +194,24 @@ def _history_to_dict(h: Any) -> dict:
     }
 
 
+_FETCH_BUDGET_SECONDS = 25.0
+_FETCH_CHUNK_DAYS = 120
+
+
+def _chunk_ranges(ranges: list[tuple[str, str]], days: int) -> list[tuple[str, str]]:
+    """Split ISO date ranges into <= *days* pieces, newest first (recent data matters most)."""
+    chunks: list[tuple[str, str]] = []
+    for r_start, r_end in ranges:
+        cur = date.fromisoformat(r_start)
+        stop = date.fromisoformat(r_end)
+        while cur <= stop:
+            nxt = min(cur + timedelta(days=days - 1), stop)
+            chunks.append((cur.isoformat(), nxt.isoformat()))
+            cur = nxt + timedelta(days=1)
+    chunks.reverse()
+    return chunks
+
+
 def register(mcp: FastMCP) -> None:
     cfg = settings()
 
@@ -201,11 +221,18 @@ def register(mcp: FastMCP) -> None:
         start_date: str,
         end_date: str | None = None,
         include_allocation: bool = False,
+        resolution: str = "auto",
+        max_points: int = 120,
     ) -> dict:
         """Bir yatırım fonunun belirli tarih aralığındaki NAV (pay değeri) geçmişini döndürür.
 
-        Veri önce DuckDB cache'inden kontrol edilir; bulunamazsa TEFAS API'sine
-        istek atılır ve sonuç cache'lenir.
+        Veri önce yerel DuckDB cache'inden okunur; eksik kısımlar TEFAS'tan en fazla ~25 sn
+        bütçeyle çekilir. Bütçe aşılırsa eldeki veri `partial: true` ile hemen döner ve
+        aynı çağrı tekrarlanınca kalan kısım tamamlanır.
+
+        Uzun aralıklar token tasarrufu için otomatik seyreltilir (günlük → haftalık → aylık,
+        dönem sonu fiyatı). `summary` bloğu (getiri, min/max, maks. düşüş, yıllık oynaklık)
+        her zaman TÜM günlük veriden hesaplanır.
 
         ⚠️ Fon kodu bilinmiyorsa önce search_funds kullanın.
         Yanıtta error="fund_not_found" gelirse farklı kodlar tahmin etmeyin — search_funds ile doğrulayın.
@@ -215,9 +242,13 @@ def register(mcp: FastMCP) -> None:
             start_date: Başlangıç tarihi ISO formatında (YYYY-MM-DD).
             end_date: Bitiş tarihi ISO formatında. Belirtilmezse bugün kullanılır.
             include_allocation: True ise her güne ait portföy dağılımı da getirilir.
+            resolution: "auto" (varsayılan; max_points'e sığacak en sık çözünürlük),
+                "daily", "weekly" veya "monthly".
+            max_points: Döndürülecek en fazla nokta sayısı (varsayılan 120, üst sınır 500).
 
         Returns:
-            {fund_code, entries: [{date, price, portfolio_size, share_count, person_count}]}
+            {fund_code, entries: [{date, price, portfolio_size, share_count, person_count}],
+             summary, resolution, total_available_points, partial?}
             Fon bulunamazsa: {fund_code, entries: [], error: "fund_not_found", message: ...}
         """
         code = fund_code.strip().upper()
@@ -231,10 +262,19 @@ def register(mcp: FastMCP) -> None:
                 cached = db.price_cache_get(code, start_date, end, cfg.cache_ttl_price)
                 if cached is not None:
                     logger.debug("Cache hit: price_cache %s %s–%s", code, start_date, end)
-                    return {"fund_code": code, "entries": cached, "source": "cache"}
+                    return shape_price_result(
+                        {"fund_code": code, "entries": cached, "source": "cache"},
+                        resolution=resolution,
+                        max_points=max_points,
+                    )
 
             fetched_any = False
-            for m_start, m_end in missing:
+            partial = False
+            deadline = time.monotonic() + _FETCH_BUDGET_SECONDS
+            for m_start, m_end in _chunk_ranges(missing, _FETCH_CHUNK_DAYS):
+                if time.monotonic() >= deadline:
+                    partial = True
+                    break
                 s_dt = to_business_day(date.fromisoformat(m_start))
                 e_dt = to_business_day(date.fromisoformat(m_end))
                 funds = fetch_with_fallback(code, s_dt, e_dt, **ft_kwargs)
@@ -261,7 +301,7 @@ def register(mcp: FastMCP) -> None:
                     [code, start_date, end],
                 ).fetchall()
 
-            if not db_rows and not fetched_any:
+            if not db_rows and not fetched_any and not partial:
                 return {
                     "fund_code": code,
                     "entries": [],
@@ -281,7 +321,7 @@ def register(mcp: FastMCP) -> None:
                 }
                 for r in db_rows
             ]
-            if entries:
+            if entries and not partial:
                 db.price_cache_set(code, [], start_date=start_date, end_date=end)
 
             today_str = _today()
@@ -290,6 +330,12 @@ def register(mcp: FastMCP) -> None:
                 "entries": entries,
                 "source": "api",
             }
+            if partial:
+                result_entries["partial"] = True
+                result_entries["note"] = (
+                    "TEFAS'tan eksik aralık henüz tamamlanamadı; eldeki yerel veri döndürüldü. "
+                    "Kalan kısmı tamamlamak için aynı çağrıyı tekrarlayın."
+                )
             if entries:
                 latest = entries[-1]["date"]
                 result_entries["latest_entry_date"] = latest
@@ -298,7 +344,7 @@ def register(mcp: FastMCP) -> None:
                         f"Bugün ({today_str}) için fiyat henüz yayımlanmamış. "
                         f"En son kayıt {latest} tarihlidir (tatil veya erken saat)."
                     )
-            return result_entries
+            return shape_price_result(result_entries, resolution=resolution, max_points=max_points)
 
         start_dt = to_business_day(date.fromisoformat(start_date))
         end_dt = to_business_day(date.fromisoformat(end))
