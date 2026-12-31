@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from kap_client import RateLimitError as KapRateLimitError
 from tefas_client import RateLimitError as TefasRateLimitError
 
 from fon_mcp import _db as db
@@ -96,7 +97,7 @@ def _fake_tefas_cls(fetch_fn, alloc_fn=None):
     return _FakeTefas
 
 
-def _fake_kap_cls(disc_fn):
+def _fake_kap_cls(disc_fn, funds_fn=None):
     class _FakeKap:
         def __init__(self, **kwargs) -> None:
             self._before = kwargs.get("before_request")
@@ -111,6 +112,11 @@ def _fake_kap_cls(disc_fn):
             if self._before:
                 self._before()
             return disc_fn(**kwargs)
+
+        def fetch_funds(self, group, **kwargs):
+            if self._before:
+                self._before()
+            return funds_fn(group) if funds_fn else []
 
     return _FakeKap
 
@@ -356,8 +362,9 @@ def test_watchlist_deep_sync_allocations_and_kap(tmp_path) -> None:
         }
 
     def fake_disc(**kwargs):
-        assert kwargs["fund_code"] == "AFA"
+        assert kwargs["fund_oids"] == ["123"]
         assert kwargs["fund_group"] == "YF"
+        assert "fund_code" not in kwargs
         return [_make_fake_disclosure(5001, "AFA", datetime(2026, 3, 18, 10, 0))]
 
     sync = SyncEngine(
@@ -524,3 +531,85 @@ def test_allocation_backfill_runs_after_price_backfill_completes(tmp_path) -> No
     cov = sync.status(today=today)["coverage"]["YAT"]
     assert cov["is_allocations_backfill_complete"] is True
     assert cov["allocations_backfill_progress_pct"] == 100.0
+
+
+# ---------------------------------------------------------------------------
+# Watchlist KAP sync: per-fund (OID) query
+# ---------------------------------------------------------------------------
+
+
+def _watch_funds_without_cached_oid(*codes: str) -> None:
+    """Watch *codes*, cached as YF funds whose OID is unknown."""
+    for code in codes:
+        db.watchlist_add(code)
+    db.cache_set(
+        "fund_list_cache",
+        "cache_key",
+        "kap_funds:YF:active",
+        [{"oid": "", "code": code} for code in codes],
+    )
+
+
+def _run_kap_sync(tmp_path, funds_fn):
+    queries: list[dict] = []
+
+    def fake_disc(**kwargs):
+        queries.append(kwargs)
+        return []
+
+    sync = SyncEngine(
+        FonEngine(_make_cfg(tmp_path)),
+        tefas_cls=_fake_tefas_cls(lambda *a, **kw: {}),
+        kap_cls=_fake_kap_cls(fake_disc, funds_fn),
+    )
+    res = sync.run_once(mode="watchlist", today=date(2026, 3, 20))
+    return res, queries
+
+
+def test_watchlist_kap_fetches_fund_list_once_per_group(tmp_path) -> None:
+    _watch_funds_without_cached_oid("AFA", "THF")
+    list_calls: list[str] = []
+
+    def fake_funds(group):
+        list_calls.append(group)
+        return [SimpleNamespace(code="AFA", oid="oid-a"), SimpleNamespace(code="THF", oid="oid-t")]
+
+    _, queries = _run_kap_sync(tmp_path, fake_funds)
+
+    assert list_calls == ["YF"]
+    assert sorted(q["fund_oids"][0] for q in queries) == ["oid-a", "oid-t"]
+    assert all(q["fund_group"] == "YF" and "fund_code" not in q for q in queries)
+
+
+def test_watchlist_kap_falls_back_when_oid_is_unknown(tmp_path) -> None:
+    _watch_funds_without_cached_oid("AFA")
+
+    _, queries = _run_kap_sync(tmp_path, lambda group: [])
+
+    assert len(queries) == 1
+    assert queries[0]["fund_code"] == "AFA"
+    assert queries[0]["fund_group"] == "YF"
+    assert "fund_oids" not in queries[0]
+
+
+def test_watchlist_kap_falls_back_when_fund_list_fails(tmp_path) -> None:
+    _watch_funds_without_cached_oid("AFA")
+
+    def broken_funds(group):
+        raise RuntimeError("connection reset")
+
+    _, queries = _run_kap_sync(tmp_path, broken_funds)
+
+    assert [q["fund_code"] for q in queries] == ["AFA"]
+
+
+def test_watchlist_kap_stops_on_rate_limit_while_resolving_oid(tmp_path) -> None:
+    _watch_funds_without_cached_oid("AFA")
+
+    def limited_funds(group):
+        raise KapRateLimitError(retry_after=0.01)
+
+    res, queries = _run_kap_sync(tmp_path, limited_funds)
+
+    assert res["rate_limited"] is True
+    assert queries == []

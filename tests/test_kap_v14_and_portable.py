@@ -431,3 +431,31 @@ def test_portable_export_import_merge_and_replace(tmp_path) -> None:
         assert len(db.price_cache_get("AFT", "2026-11-01", "2026-11-05", 86400) or []) == 1
     finally:
         db.close()
+
+
+def test_get_expected_disclosures_does_not_widen_to_group_without_oid(mcp) -> None:
+    kap.register(mcp)
+    db.cache_set(
+        "fund_list_cache",
+        "cache_key",
+        "kap_funds:YF:active",
+        [{"oid": "oid_aft", "code": "AFT"}],
+    )
+    mock_kap = MagicMock()
+    mock_kap.__enter__ = MagicMock(return_value=mock_kap)
+    mock_kap.__exit__ = MagicMock(return_value=False)
+    mock_kap.fetch_expected_fund_disclosures.return_value = []
+
+    with (
+        patch("fon_mcp.tools.kap.Kap", return_value=mock_kap),
+        patch("fon_mcp.tools.kap._warmup_mod._warmup_kap_fund_groups"),
+    ):
+        none_found = mcp.tools["get_expected_disclosures"](["XXX"])
+        mock_kap.fetch_expected_fund_disclosures.assert_not_called()
+        partial = mcp.tools["get_expected_disclosures"](["AFT", "XXX"])
+
+    assert none_found["items"] == []
+    assert none_found["unresolved_funds"] == ["XXX"]
+    assert partial["unresolved_funds"] == ["XXX"]
+    kwargs = mock_kap.fetch_expected_fund_disclosures.call_args.kwargs
+    assert kwargs["fund_oids"] == ["oid_aft"]

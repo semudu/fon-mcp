@@ -450,3 +450,39 @@ class TestKapHardening:
         assert r1 == {"url": url, "content": "Önemli bildirim metni", "source": "api"}
         assert r2 == {"url": url, "content": "Önemli bildirim metni", "source": "cache"}
         mock_kap.fetch_disclosure_detail.assert_called_once_with(url, as_text=True, use_export=True)
+
+
+class TestPerFundQuery:
+    """byCriteria calls filter by fund OID on the server when the OID is known."""
+
+    def test_disclosures_query_uses_fund_oid(self, tools):
+        mock_kap = _mock_kap_cm("fetch_fund_disclosures", [_make_disclosure()])
+        mock_kap.fetch_funds.return_value = [_make_fund("THF", oid="abc123")]
+
+        with patch("fon_mcp.tools.kap.Kap", return_value=mock_kap):
+            tools["get_fund_disclosures"]("THF", "2025-01-01", "2025-03-31", fund_group="YF")
+
+        kwargs = mock_kap.fetch_fund_disclosures.call_args.kwargs
+        assert kwargs["fund_oids"] == ["abc123"]
+        assert kwargs["fund_group"] == "YF"
+        assert "fund_code" not in kwargs
+
+    def test_chunked_fetch_sends_oid_with_group_on_every_chunk(self):
+        mock_kap = MagicMock()
+        mock_kap.fetch_fund_disclosures.return_value = []
+
+        kap._fetch_disclosures_chunked(
+            mock_kap,
+            start_date="2025-11-15",
+            end_date="2026-01-15",
+            fund_code="THF",
+            fund_group="YF",
+            fund_oid="abc123",
+        )
+
+        calls = mock_kap.fetch_fund_disclosures.call_args_list
+        assert len(calls) == 2
+        for call in calls:
+            assert call.kwargs["fund_oids"] == ["abc123"]
+            assert call.kwargs["fund_group"] == "YF"
+            assert "fund_code" not in call.kwargs

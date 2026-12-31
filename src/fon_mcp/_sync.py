@@ -656,12 +656,23 @@ class SyncEngine:
                 return 0
 
         start_dt = eff_today - timedelta(days=_WATCHLIST_KAP_DAYS)
+        # KAP truncates a response at 2000 rows, so a group-wide query filtered by
+        # code on the client silently loses older rows. ``fund_oids`` filters on the
+        # server, but KAP answers HTTP 500 unless ``fund_group`` is sent with it.
+        fund_oid = self.engine.resolve_fund_oid(
+            code,
+            fund_group,
+            client_cls=self._kap_cls,
+            priority=priority,
+            stop_event=self._stop_event,
+        )
+        fund_filter: dict[str, Any] = {"fund_oids": [fund_oid]} if fund_oid else {"fund_code": code}
         disclosures = self.engine.call_kap(
             lambda k: k.fetch_fund_disclosures(
                 start_date=start_dt.isoformat(),
                 end_date=eff_today.isoformat(),
-                fund_code=code,
                 fund_group=fund_group,
+                **fund_filter,
             ),
             client_cls=self._kap_cls,
             priority=priority,

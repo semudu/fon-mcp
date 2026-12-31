@@ -44,6 +44,8 @@ class FonEngine:
             "kap", min_interval=self.cfg.kap_min_interval_seconds
         )
         self.singleflight = Singleflight()
+        self._fund_oids_lock = threading.Lock()
+        self._fund_oids: dict[str, dict[str, str]] = {}  # group -> {code: oid}
         self._sync: SyncEngine | None = None
 
     @property
@@ -164,6 +166,48 @@ class FonEngine:
                 if attempt + 1 >= attempts:
                     raise
         raise RuntimeError("Unreachable KAP retry state")
+
+    def resolve_fund_oid(
+        self,
+        fund_code: str,
+        fund_group: str,
+        *,
+        client_cls: Any = Kap,
+        priority: Priority = Priority.HIGH,
+        stop_event: threading.Event | None = None,
+    ) -> str | None:
+        """Return the KAP OID of *fund_code*, or ``None`` if it cannot be determined.
+
+        The persisted fund list is checked first. On a miss the list of
+        *fund_group* is fetched once and kept for the lifetime of this engine.
+        Rate-limit errors propagate; other failures return ``None`` so callers
+        can fall back to the group-wide query.
+        """
+        code = fund_code.strip().upper()
+        oid = db.lookup_fund_oid(code)
+        if oid:
+            return oid
+
+        group = fund_group.strip().upper()
+        with self._fund_oids_lock:
+            oids = self._fund_oids.get(group)
+        if oids is None:
+            try:
+                funds = self.call_kap(
+                    lambda k: k.fetch_funds(group),
+                    client_cls=client_cls,
+                    priority=priority,
+                    stop_event=stop_event,
+                )
+                oids = {f.code.strip().upper(): f.oid for f in funds if f.oid}
+            except KapRateLimitError:
+                raise
+            except Exception as exc:
+                logger.warning("KAP fund list fetch failed (%s): %s", group, exc)
+                return None
+            with self._fund_oids_lock:
+                self._fund_oids[group] = oids
+        return oids.get(code)
 
     def status(self) -> dict[str, Any]:
         """Return operational status for DB, rate limiters, singleflight, and sync."""

@@ -390,6 +390,7 @@ def register(mcp: FastMCP) -> None:
 
         if not used_filter:
             if resolved_group:
+                oid = get_engine().resolve_fund_oid(code, resolved_group, client_cls=Kap)
                 disclosures = get_engine().call_kap(
                     lambda kap: _fetch_disclosures_chunked(
                         kap,
@@ -398,6 +399,7 @@ def register(mcp: FastMCP) -> None:
                         fund_code=code,
                         fund_group=resolved_group,
                         subject_oids=subject_oids,
+                        fund_oid=oid,
                     ),
                     client_cls=Kap,
                 )
@@ -812,6 +814,11 @@ def register(mcp: FastMCP) -> None:
 
         # --- Strateji 2: byCriteria endpoint (chunked, date-range) ---
         if not with_attachment:
+            oid = (
+                get_engine().resolve_fund_oid(code, resolved_group, client_cls=Kap)
+                if resolved_group
+                else None
+            )
             for days in search_ranges:
                 actual_days = days
                 start_dt = end_dt - timedelta(days=days)
@@ -832,6 +839,7 @@ def register(mcp: FastMCP) -> None:
                             fund_code=code,
                             fund_group=resolved_group,
                             subject_oids=subject_oids,
+                            fund_oid=oid,
                         ),
                         client_cls=Kap,
                     )
@@ -1214,6 +1222,7 @@ def register(mcp: FastMCP) -> None:
         if not discs and resolved_group:
             end_dt = date.today()
             start_dt = end_dt - timedelta(days=365)
+            oid = get_engine().resolve_fund_oid(code, resolved_group, client_cls=Kap)
             discs = get_engine().call_kap(
                 lambda k: _fetch_disclosures_chunked(
                     k,
@@ -1222,6 +1231,7 @@ def register(mcp: FastMCP) -> None:
                     fund_code=code,
                     fund_group=resolved_group,
                     subject_oids=[subject_oid],
+                    fund_oid=oid,
                 ),
                 client_cls=Kap,
             )
@@ -1271,7 +1281,8 @@ def register(mcp: FastMCP) -> None:
         """Fonların KAP'taki beklenen (planlanan) bildirim takvimini döndürür.
 
         `fund_codes` verilmezse yerel watchlist'teki fonları kullanır; watchlist de
-        boşsa ilgili `fund_group` için genel takvimi sorgular.
+        boşsa ilgili `fund_group` için genel takvimi sorgular. KAP OID'i bulunamayan
+        kodlar `unresolved_funds` alanında döner; hiçbiri bulunamazsa sonuç boştur.
 
         Args:
             fund_codes: Opsiyonel fon kodu listesi (örn. ["AFT", "MAC"]).
@@ -1286,22 +1297,27 @@ def register(mcp: FastMCP) -> None:
             codes = [w["fund_code"] for w in watched]
 
         fund_oids: list[str] = []
-        if codes:
-            for code in codes:
+        unresolved: list[str] = []
+        for code in codes:
+            oid = db.lookup_fund_oid(code)
+            if not oid:
+                _warmup_mod._warmup_kap_fund_groups(cfg)
                 oid = db.lookup_fund_oid(code)
-                if not oid:
-                    _warmup_mod._warmup_kap_fund_groups(cfg)
-                    oid = db.lookup_fund_oid(code)
-                if oid:
-                    fund_oids.append(oid)
+            if oid:
+                fund_oids.append(oid)
+            else:
+                unresolved.append(code)
 
-        items = get_engine().call_kap(
-            lambda k: k.fetch_expected_fund_disclosures(
-                fund_group=group,
-                fund_oids=fund_oids or None,
-            ),
-            client_cls=Kap,
-        )
+        # OID'siz sorgu grubun tamamını döndürür; fon istendiyse buna düşme.
+        items = []
+        if fund_oids or not codes:
+            items = get_engine().call_kap(
+                lambda k: k.fetch_expected_fund_disclosures(
+                    fund_group=group,
+                    fund_oids=fund_oids or None,
+                ),
+                client_cls=Kap,
+            )
         rows = [
             {
                 "fund_code": it.fund_code,
@@ -1317,6 +1333,7 @@ def register(mcp: FastMCP) -> None:
         return {
             "fund_group": group,
             "requested_funds": codes,
+            "unresolved_funds": unresolved,
             "items": rows,
             "count": len(rows),
         }
@@ -1458,6 +1475,11 @@ def _resolve_and_parse_holdings(
             logger.warning("Holdings filter endpoint failed (%s): %s", code, exc)
 
     if not with_attachment:
+        oid = (
+            get_engine().resolve_fund_oid(code, resolved_group, client_cls=Kap)
+            if resolved_group
+            else None
+        )
         for days in (60, 180, 365):
             start_dt = end_dt - timedelta(days=days)
             if resolved_group:
@@ -1469,6 +1491,7 @@ def _resolve_and_parse_holdings(
                         fund_code=code,
                         fund_group=resolved_group,
                         subject_oids=[subject_oid],
+                        fund_oid=oid,
                     ),
                     client_cls=Kap,
                 )
@@ -1579,13 +1602,21 @@ def _fetch_disclosures_chunked(
     fund_code: str,
     fund_group: str,
     subject_oids: list[str] | None = None,
+    fund_oid: str | None = None,
 ) -> list:
     """KAP API'sinin aynı takvim yılı ve 90-gün sınırlarını aşmamak için aralığı böler.
 
     Önce takvim yılı sınırından böler (yıl geçişinde KAP HTTP 500 döndürür),
     ardından her yıl içi aralığı en fazla 90 günlük parçalara ayırır.
+
+    ``fund_oid`` verilirse süzme sunucuda yapılır. Verilmezse grubun tamamı
+    indirilip ``fund_code`` ile istemcide süzülür; KAP yanıtı 2000 kayıtta
+    kestiği için eski bildirimler eksik kalabilir.
     """
     from datetime import date as _date
+
+    # KAP, fund_oids'i fund_group olmadan gönderince HTTP 500 döndürür.
+    fund_filter: dict = {"fund_oids": [fund_oid]} if fund_oid else {"fund_code": fund_code}
 
     start_dt = _date.fromisoformat(start_date)
     end_dt = _date.fromisoformat(end_date)
@@ -1594,9 +1625,9 @@ def _fetch_disclosures_chunked(
         return kap.fetch_fund_disclosures(
             start_date=start_date,
             end_date=end_date,
-            fund_code=fund_code,
             fund_group=fund_group,
             subject_oids=subject_oids,
+            **fund_filter,
         )
 
     seen: set[int] = set()
@@ -1611,9 +1642,9 @@ def _fetch_disclosures_chunked(
             batch = kap.fetch_fund_disclosures(
                 start_date=chunk_start.isoformat(),
                 end_date=chunk_end.isoformat(),
-                fund_code=fund_code,
                 fund_group=fund_group,
                 subject_oids=subject_oids,
+                **fund_filter,
             )
             for d in batch:
                 if d.index not in seen:
