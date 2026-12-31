@@ -1,6 +1,6 @@
 """fon-mcp: Local Turkish fund market intelligence server & MCP."""
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 from fon_mcp._bridge import daemon_base_url, probe_daemon, run_stdio_bridge
 from fon_mcp._engine import FonEngine, get_engine, reset_engine, set_engine

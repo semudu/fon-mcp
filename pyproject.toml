@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fon-mcp"
-version = "0.3.1"
+version = "0.4.0"
 description = "Local Turkish investment fund data server & MCP (TEFAS + BEFAS + KAP) with DuckDB warehouse, background catch-up sync, Streamable HTTP daemon, and stdio bridge."
 readme = "README.md"
 license = { file = "LICENSE" }
